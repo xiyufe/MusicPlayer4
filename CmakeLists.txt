@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.16)
+project(minimal_MusicPlayer3 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+
+# 根据你的 FFmpeg 编译位置调整
+set(FFMPEG_ROOT "third_party/ffmpeg-audio")
+set(FFMPEG_INCLUDE "${FFMPEG_ROOT}/win64/include")
+set(FFMPEG_LIB "${FFMPEG_ROOT}/win64/lib")
+
+add_executable(MusicPlayer3 core/core.cpp apps/windows/main.cpp)
+
+get_target_property(INC_DIRS MusicPlayer3 INCLUDE_DIRECTORIES)
+target_include_directories(MusicPlayer3 PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/third_party/miniaudio   # miniaudio.h 所在目录
+    ${CMAKE_SOURCE_DIR}/core/include
+)
+target_compile_options(MusicPlayer3 PRIVATE
+    -I${FFMPEG_INCLUDE}
+    -I${CMAKE_SOURCE_DIR}/third_party/miniaudio
+    -I${CMAKE_SOURCE_DIR}/core/include
+)
+target_link_directories(MusicPlayer3 PRIVATE ${FFMPEG_LIB})
+target_link_libraries(MusicPlayer3 PRIVATE
+    avformat avcodec swresample avutil
+)
+# MinGW 下可能需要显式链接一些系统库
+if(MINGW)
+    target_link_libraries(MusicPlayer3 PRIVATE m pthread)
+endif()
+if(WIN32)
+    target_link_libraries(MusicPlayer3 PRIVATE shell32)
+endif()

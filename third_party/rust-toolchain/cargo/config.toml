@@ -1,0 +1,8 @@
+[source.crates-io]
+replace-with = "localproxy"
+
+[source.localproxy]
+registry = "sparse+http://127.0.0.1:18765/index/"
+
+[net]
+git-fetch-with-cli = false
