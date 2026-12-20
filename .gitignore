@@ -30,6 +30,7 @@ build/
 
 # ---- Local sample ----
 *.mp3
+*.wav
 code.cpp
 
 
@@ -38,9 +39,4 @@ code.cpp
 # pkg-config path need the headers and import libraries to compile, so a clone
 # without them cannot be built.  The rules above would drop the DLLs and the
 # MinGW import libraries, so re-include them explicitly.
-!third_party/ffmpeg-audio/win64/bin/*.dll
-!third_party/ffmpeg-audio/win64/lib/*.dll.a
-# Android: the same rule, for the arm64 cross build.  The .so files sit under
-# lib/<abi>/ because that is the layout both the linker and the packaging step
-# want; headers are not ignored to begin with.
-!third_party/ffmpeg-audio/android-arm64/lib/*/*.so
+!third_party/ffmpeg-9.1-audio

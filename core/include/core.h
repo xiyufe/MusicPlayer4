@@ -3,27 +3,29 @@
 
 namespace core {
 
-// 播放一个 UTF-8 编码的本地文件，阻塞到播完或被 stop() 打断
-// 返回 0 成功，非 0 失败
-int playFile(const char* utf8Path);
+// playFile 的返回值
+enum class PlayResult : int {
+    Ok             = 0,   // 正常播完或被 stop() 打断
+    InvalidArg     = 1,   // 路径为 nullptr 或空串
+    DeviceInitFail = 2,   // ma_device_init / ma_pcm_rb_init 失败
+    DeviceStartFail = 3,  // ma_device_start 失败
+    DecodeFail     = 4,   // 解码失败（open / stream / codec / swr 错误）
+    AlreadyPlaying = 5,   // 已有播放实例，拒绝重入
+};
 
-// 请求停止当前播放（线程安全，可在任意线程调用）
+PlayResult playFile(const char* utf8Path);
+
 void stop();
 
-// 暂停 / 恢复（线程安全）
 void pause();
 void resume();
 
-// 跳转到指定毫秒位置（线程安全，异步执行）
 void seek(uint64_t positionMs);
 
-// 已播放毫秒数（近似，含设备缓冲延迟）
 uint64_t getPositionMs();
 
-// 曲目总时长毫秒数；尚未解析出时返回 0
 uint64_t getDurationMs();
 
-// 当前是否处于"正在播放"状态（暂停或已播完时为 false）
 bool isPlaying();
 
 }

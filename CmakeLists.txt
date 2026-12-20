@@ -3,27 +3,45 @@ project(minimal_MusicPlayer3 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 
 # 根据你的 FFmpeg 编译位置调整
-set(FFMPEG_ROOT "third_party/ffmpeg-audio")
+set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-9.1-audio")
 set(FFMPEG_INCLUDE "${FFMPEG_ROOT}/win64/include")
 set(FFMPEG_LIB "${FFMPEG_ROOT}/win64/lib")
+set(FFMPEG_BIN "${FFMPEG_ROOT}/win64/bin")
 
-add_executable(MusicPlayer3 core/core.cpp apps/windows/main.cpp)
+add_executable(MusicPlayer3 
+    core/core.cpp 
+    core/library/library_db.cpp
+    core/library/library_service.cpp
+    apps/windows/main.cpp
 
-get_target_property(INC_DIRS MusicPlayer3 INCLUDE_DIRECTORIES)
+)
+
 target_include_directories(MusicPlayer3 PRIVATE
     ${FFMPEG_INCLUDE}
     ${CMAKE_SOURCE_DIR}/third_party/miniaudio   # miniaudio.h 所在目录
     ${CMAKE_SOURCE_DIR}/core/include
 )
-target_compile_options(MusicPlayer3 PRIVATE
-    -I${FFMPEG_INCLUDE}
-    -I${CMAKE_SOURCE_DIR}/third_party/miniaudio
-    -I${CMAKE_SOURCE_DIR}/core/include
-)
-target_link_directories(MusicPlayer3 PRIVATE ${FFMPEG_LIB})
+
 target_link_libraries(MusicPlayer3 PRIVATE
-    avformat avcodec swresample avutil
+    "${FFMPEG_LIB}/libavformat.dll.a"
+    "${FFMPEG_LIB}/libavcodec.dll.a"
+    "${FFMPEG_LIB}/libswresample.dll.a"
+    "${FFMPEG_LIB}/libavutil.dll.a"
+    m pthread shell32
 )
+
+add_custom_command(TARGET MusicPlayer3 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${FFMPEG_BIN}/avcodec-63.dll"
+        "${FFMPEG_BIN}/avformat-63.dll"
+        "${FFMPEG_BIN}/avutil-61.dll"
+        "${FFMPEG_BIN}/swresample-7.dll"
+        "${FFMPEG_BIN}/libwinpthread-1.dll"
+        "$<TARGET_FILE_DIR:MusicPlayer3>"
+)
+
+target_compile_options(MusicPlayer3 PRIVATE -Wall -Wextra -Wunused-variable)
+
 # MinGW 下可能需要显式链接一些系统库
 if(MINGW)
     target_link_libraries(MusicPlayer3 PRIVATE m pthread)
