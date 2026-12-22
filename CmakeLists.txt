@@ -1,25 +1,60 @@
 cmake_minimum_required(VERSION 3.16)
-project(minimal_MusicPlayer3 LANGUAGES CXX)
+project(minimal_MusicPlayer3 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 
-# 根据你的 FFmpeg 编译位置调整
-set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-9.1-audio")
+# ---- FFmpeg ----
+set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-audio")
 set(FFMPEG_INCLUDE "${FFMPEG_ROOT}/win64/include")
 set(FFMPEG_LIB "${FFMPEG_ROOT}/win64/lib")
 set(FFMPEG_BIN "${FFMPEG_ROOT}/win64/bin")
 
+# ---- sqlite3 ----
+add_library(sqlite3 STATIC
+    third_party/sqlite3/sqlite3.c
+)
+target_include_directories(sqlite3 PUBLIC third_party/sqlite3)
+target_compile_definitions(sqlite3 PRIVATE
+    SQLITE_THREADSAFE=1        # 多线程安全（配合 FULLMUTEX）
+    SQLITE_DEFAULT_MEMSTATUS=0 # 少一次内存统计开销
+    SQLITE_OMIT_LOAD_EXTENSION # 不加载 .so/.dll 扩展
+    SQLITE_OMIT_DEPRECATED
+    SQLITE_DQS=0               # 禁止双引号当字符串用（易踩坑）
+)
+
+
+# ---- TagLib（源码，编译为静态库，编进项目）----
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)   # 静态库，省去分发 DLL
+set(BUILD_TESTING    OFF CACHE BOOL "" FORCE)    # 不编译 TagLib 自己的测试
+set(BUILD_EXAMPLES   OFF CACHE BOOL "" FORCE)
+set(BUILD_BINDINGS   OFF CACHE BOOL "" FORCE)
+set(BUILD_WITH_UTFCpp ON CACHE BOOL "" FORCE)    # 用已经 vendor 的 3rdparty/utfcpp
+
+add_subdirectory(third_party/taglib EXCLUDE_FROM_ALL)
+target_compile_definitions(tag PRIVATE UNICODE _UNICODE)
+
 add_executable(MusicPlayer3 
-    core/core.cpp 
-    core/library/library_db.cpp
-    core/library/library_service.cpp
+    core/core.cpp
+    core/library/library_store.cpp
+    core/library/schema.cpp
+    core/library/metadata.cpp
+    core/library/fingerprint.cpp
+    core/library/scanner.cpp
+    core/library/sort_key.cpp
+    core/library/query.cpp
     apps/windows/main.cpp
+
+
+
+
 
 )
 
 target_include_directories(MusicPlayer3 PRIVATE
     ${FFMPEG_INCLUDE}
     ${CMAKE_SOURCE_DIR}/third_party/miniaudio   # miniaudio.h 所在目录
-    ${CMAKE_SOURCE_DIR}/core/include
+    ${CMAKE_SOURCE_DIR}/third_party/sqlite3
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/core/library
 )
 
 target_link_libraries(MusicPlayer3 PRIVATE
@@ -27,7 +62,8 @@ target_link_libraries(MusicPlayer3 PRIVATE
     "${FFMPEG_LIB}/libavcodec.dll.a"
     "${FFMPEG_LIB}/libswresample.dll.a"
     "${FFMPEG_LIB}/libavutil.dll.a"
-    m pthread shell32
+    tag
+    sqlite3
 )
 
 add_custom_command(TARGET MusicPlayer3 POST_BUILD
@@ -39,6 +75,123 @@ add_custom_command(TARGET MusicPlayer3 POST_BUILD
         "${FFMPEG_BIN}/libwinpthread-1.dll"
         "$<TARGET_FILE_DIR:MusicPlayer3>"
 )
+
+
+# ---- library_store 测试 ----
+add_executable(library_store_test
+    core/tests/test_main.cpp
+    core/tests/library_store_test.cpp
+    core/library/library_store.cpp
+    core/library/schema.cpp
+)
+target_include_directories(library_store_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(library_store_test PRIVATE sqlite3)
+add_test(NAME library_store_test COMMAND library_store_test)
+
+# ---- metadata 测试 ----
+add_executable(metadata_test
+    core/tests/test_main.cpp
+    core/tests/metadata_test.cpp
+    core/library/metadata.cpp
+)
+target_include_directories(metadata_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(metadata_test PRIVATE tag)
+add_test(NAME metadata_test COMMAND metadata_test)
+
+
+# ---- sort_key 测试 ----
+add_executable(sort_key_test
+    core/tests/test_main.cpp
+    core/tests/sort_key_test.cpp
+    core/library/sort_key.cpp
+)
+target_include_directories(sort_key_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+add_test(NAME sort_key_test COMMAND sort_key_test)
+
+
+# ---- fingerprint 测试 ----
+add_executable(fingerprint_test
+    core/tests/test_main.cpp
+    core/tests/fingerprint_test.cpp
+    core/library/fingerprint.cpp
+)
+target_include_directories(fingerprint_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(fingerprint_test PRIVATE
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+add_test(NAME fingerprint_test COMMAND fingerprint_test)
+
+# ---- scanner 测试 ----
+add_executable(scanner_test
+    core/tests/test_main.cpp
+    core/tests/scanner_test.cpp
+    core/library/scanner.cpp
+    core/library/library_store.cpp
+    core/library/schema.cpp
+    core/library/metadata.cpp
+    core/library/fingerprint.cpp
+    core/library/sort_key.cpp
+    core/library/query.cpp
+)
+target_include_directories(scanner_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(scanner_test PRIVATE
+    sqlite3
+    tag
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+add_test(NAME scanner_test COMMAND scanner_test)
+
+# ---- query 测试 ----
+add_executable(query_test
+    core/tests/test_main.cpp
+    core/tests/query_test.cpp
+    core/library/query.cpp
+    core/library/scanner.cpp
+    core/library/library_store.cpp
+    core/library/schema.cpp
+    core/library/metadata.cpp
+    core/library/fingerprint.cpp
+    core/library/sort_key.cpp
+)
+target_include_directories(query_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(query_test PRIVATE
+    sqlite3
+    tag
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+add_test(NAME query_test COMMAND query_test)
+
+
+
+
+
+
+
+
+
+
+
 
 target_compile_options(MusicPlayer3 PRIVATE -Wall -Wextra -Wunused-variable)
 

@@ -1,0 +1,229 @@
+#include "metadata.h"
+
+#include <taglib/fileref.h>
+#include <taglib/tag.h>
+#include <taglib/tpropertymap.h>
+#include <taglib/audioproperties.h>
+
+#include <cctype>
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+
+namespace core::library {
+
+namespace {
+
+// 从 PropertyMap 取第一个值转 UTF-8；不存在或空返回 ""。
+// PropertyMap 的 key 是规范化的字符串（如 "TITLE"、"ALBUMARTIST"），
+// TagLib 内部会把不同格式的标签统一映射到这些规范键上。
+std::string firstProp(const TagLib::PropertyMap& props, const char* key) {
+    auto it = props.find(key);
+    if (it == props.end() || it->second.isEmpty()) return "";
+    return it->second.front().to8Bit(true);   // true = UTF-8
+}
+
+// 解析 "3"、"3/12"、"003" 这类字符串的首个整数；失败返回 0
+int parseIntOrZero(const std::string& s) {
+    if (s.empty()) return 0;
+    auto slash = s.find('/');
+    std::string head = (slash == std::string::npos) ? s : s.substr(0, slash);
+    // 跳前导空白
+    size_t i = 0;
+    while (i < head.size() && std::isspace(static_cast<unsigned char>(head[i]))) ++i;
+    if (i == head.size()) return 0;
+    try {
+        return std::stoi(head.substr(i));
+    } catch (...) {
+        return 0;
+    }
+}
+
+std::string toLowerAscii(std::string s) {
+    for (auto& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+std::string codecFromExtension(const std::string& utf8Path) {
+    // std::filesystem::path 在 C++20 下的构造函数可以从 char* 按本地代码页解析，
+    // 但我们要 UTF-8 语义，直接用 u8string 往返更稳。
+    std::filesystem::path p(
+        std::u8string(reinterpret_cast<const char8_t*>(utf8Path.data()),
+                      utf8Path.size()));
+    std::string ext = p.extension().string();   // 含点，如 ".mp3"
+    ext = toLowerAscii(ext);
+    if (ext == ".mp3")  return "mp3";
+    if (ext == ".flac") return "flac";
+    if (ext == ".m4a" || ext == ".mp4" || ext == ".aac") return "aac";
+    if (ext == ".ogg" || ext == ".opus") return "opus";
+    if (ext == ".wav")  return "pcm";
+    if (ext.empty()) return "";
+    return ext.substr(1);   // 去掉点
+}
+
+std::string filenameStem(const std::string& utf8Path) {
+    std::filesystem::path p(
+        std::u8string(reinterpret_cast<const char8_t*>(utf8Path.data()),
+                      utf8Path.size()));
+    auto u8 = p.stem().u8string();   // 去扩展名，保留 UTF-8
+    return std::string(u8.begin(), u8.end());
+}
+
+// 通用：按多个分隔符（每个可以是单字节或多字节 UTF-8）切分，去首尾 ASCII 空白，丢弃空 token。
+// 分隔符之间有长短时，长的优先匹配（防止短分隔符先截断长分隔符）。
+std::vector<std::string> splitByDelimiters(const std::string& s,
+                                           const std::vector<std::string>& delims) {
+    // 长分隔符排前面，匹配时优先尝试
+    std::vector<std::string> sorted = delims;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const std::string& a, const std::string& b) {
+                  return a.size() > b.size();
+              });
+
+    std::vector<std::string> out;
+    std::string current;
+    auto flush = [&]() {
+        size_t a = 0, b = current.size();
+        while (a < b && (current[a] == ' ' || current[a] == '\t')) ++a;
+        while (b > a && (current[b - 1] == ' ' || current[b - 1] == '\t')) --b;
+        if (b > a) out.emplace_back(current.substr(a, b - a));
+        current.clear();
+    };
+
+    size_t i = 0;
+    while (i < s.size()) {
+        bool matched = false;
+        for (const auto& d : sorted) {
+            if (i + d.size() <= s.size() &&
+                s.compare(i, d.size(), d) == 0) {
+                flush();
+                i += d.size();
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            current.push_back(s[i]);
+            ++i;
+        }
+    }
+    flush();
+    return out;
+}
+
+std::vector<std::string> splitArtists(const std::string& s) {
+    static const std::vector<std::string> kDelims = {
+        " featuring ", " Featuring ",
+        " feat. ", " Feat. ",
+        " ft. ", " Ft. ",
+        "/", "&", ";", "、", "×"
+    };
+    return splitByDelimiters(s, kDelims);
+}
+
+std::vector<std::string> splitGenres(const std::string& s) {
+    static const std::vector<std::string> kDelims = {
+        "/", ";", ",", "、", "|"
+    };
+    return splitByDelimiters(s, kDelims);
+}
+
+} // namespace
+
+bool readMetadata(const std::string& utf8Path, TrackMetadata& out) {
+    out = TrackMetadata{};
+
+    // TagLib::FileRef 的构造函数接收本地编码字符串；
+    // Windows 下它内部走 _wfopen（宽字符），所以传 UTF-8 反而可能在中文路径上出错。
+    // 用 FileRef(const char*, bool) 这个重载时 TagLib 期望本地编码——但 TagLib 的
+    // Windows 构建在 MinGW 下通常接受 UTF-8；如果后续发现中文路径读标签失败，
+    // 再换成 FileRef(wchar_t*) 或先转 ACP 传进来。
+
+    std::filesystem::path fsPath(std::u8string(
+        reinterpret_cast<const char8_t*>(utf8Path.data()), utf8Path.size()));
+    TagLib::FileRef file(fsPath.c_str(), true, TagLib::AudioProperties::Average);
+    if (file.isNull() || !file.file() || !file.tag()) {
+        std::fprintf(stderr, "readMetadata: cannot open %s\n", utf8Path.c_str());
+        return false;
+    }
+
+    TagLib::Tag* tag = file.tag();
+    const TagLib::PropertyMap props = tag->properties();
+
+    // ---------- 文本字段 ----------
+    out.title = firstProp(props, "TITLE");
+    // 读 ARTIST + ARTISTS：PropertyMap 可能有多项；每项内部还可能有分隔符。
+    // ARTIST 是标准 TPE1；ARTISTS 是 TXXX:ARTISTS（ID3v2.4 的"多艺术家"约定）。
+    // 两者都拆，结果合并去重。
+    {
+        auto addFromStringList = [&](const TagLib::StringList& list) {
+            for (const auto& v : list) {
+                std::string s = v.to8Bit(true);
+                auto parts = splitArtists(s);
+                for (auto& p : parts) {
+                    if (p.empty()) continue;
+                    // 简单去重：艺术家列表一般 1–5 个，线性查够用
+                    bool dup = false;
+                    for (const auto& existing : out.artists) {
+                        if (existing == p) { dup = true; break; }
+                    }
+                    if (!dup) out.artists.push_back(std::move(p));
+                }
+            }
+        };
+
+        if (auto it = props.find("ARTIST"); it != props.end()) {
+            addFromStringList(it->second);
+        }
+        // TagLib 2.x 通常把 TXXX:ARTISTS 映射为 "ARTISTS"；某些版本可能是 "TXXX:ARTISTS"
+        for (const char* key : {"ARTISTS", "TXXX:ARTISTS"}) {
+            if (auto it = props.find(key); it != props.end()) {
+                addFromStringList(it->second);
+            }
+        }
+    }
+    out.album        = firstProp(props, "ALBUM");
+    out.album_artist = firstProp(props, "ALBUMARTIST");
+    // 读 GENRE：PropertyMap 可能有多项，每项内部还可能有分隔符
+    {
+        auto it = props.find("GENRE");
+        if (it != props.end()) {
+            for (const auto& v : it->second) {
+                std::string s = v.to8Bit(true);
+                auto parts = splitGenres(s);
+                for (auto& p : parts) {
+                    if (!p.empty()) out.genres.push_back(std::move(p));
+                }
+            }
+        }
+    }
+
+    // ---------- 数字字段 ----------
+    out.track_no = parseIntOrZero(firstProp(props, "TRACKNUMBER"));
+    out.disc_no  = parseIntOrZero(firstProp(props, "DISCNUMBER"));
+    out.year     = parseIntOrZero(firstProp(props, "DATE"));
+    if (out.year == 0) out.year = static_cast<int>(tag->year());
+
+    // ---------- 音频属性 ----------
+    if (const TagLib::AudioProperties* ap = file.audioProperties()) {
+        out.duration_ms = static_cast<int64_t>(ap->lengthInMilliseconds());
+        out.sample_rate = ap->sampleRate();
+        out.channels    = ap->channels();
+        // TagLib 返回 kbps，转 bps；大多数后端返回的是整数码率
+        out.bitrate     = ap->bitrate() * 1000;
+    }
+
+    out.codec = codecFromExtension(utf8Path);
+
+    // ---------- 兜底 ----------
+    if (out.title.empty()) out.title = filenameStem(utf8Path);
+    if (out.artists.empty()) out.artists.push_back("未知艺术家");
+    if (out.album.empty())  out.album  = "未知专辑";
+    // album_artist / genre 允许为空，由 scanner 决定怎么填
+    return true;
+}
+
+} // namespace core::library
