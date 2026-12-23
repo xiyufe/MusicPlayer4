@@ -227,13 +227,12 @@ ScanStats ingestFiles(LibraryStore& store, const std::vector<ScannedFile>& files
             if (existing) {
                 if (existing->track_id == track_id) {
                     store.markFilePresent(existing->id, f.size, f.mtime_ms, verifiedAt);
-                    ++stats.linked;
                 } else {
-                    std::fprintf(stderr,
-                        "ingest: path reused by different fingerprint — skipped: %s\n",
-                        f.path.c_str());
-                    ++stats.failed;
+                    // 路径不变、内容变成库里已有的另一首歌——把这条 track_files 重挂
+                    store.reassignTrackFile(existing->id, track_id,
+                                            f.size, f.mtime_ms, verifiedAt);
                 }
+                ++stats.linked;
             } else {
                 store.insertTrackFile(track_id,
                                       f.path, f.folder, f.name,
@@ -330,12 +329,17 @@ ScanStats ingestFiles(LibraryStore& store, const std::vector<ScannedFile>& files
             store.insertTrackGenre(track_id, genre_ids[i], static_cast<int>(i));
         }
 
-        // track_files（带 verifiedAt）
-        store.insertTrackFile(track_id,
-                              f.path, f.folder, f.name,
-                              f.size, f.mtime_ms,
-                              f.size, f.mtime_ms, verifiedAt,
-                              scanStartMs);
+        // track_files：路径已存在（老文件内容变成了全新的歌）就 reassign，否则 insert
+        if (existing) {
+            store.reassignTrackFile(existing->id, track_id,
+                                    f.size, f.mtime_ms, verifiedAt);
+        } else {
+            store.insertTrackFile(track_id,
+                                  f.path, f.folder, f.name,
+                                  f.size, f.mtime_ms,
+                                  f.size, f.mtime_ms, verifiedAt,
+                                  scanStartMs);
+        }
 
         ++stats.inserted;
     }

@@ -32,6 +32,12 @@ set(BUILD_WITH_UTFCpp ON CACHE BOOL "" FORCE)    # 用已经 vendor 的 3rdparty
 add_subdirectory(third_party/taglib EXCLUDE_FROM_ALL)
 target_compile_definitions(tag PRIVATE UNICODE _UNICODE)
 
+target_include_directories(tag PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib>
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib/taglib>
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib/taglib/toolkit>
+)
+
 add_executable(MusicPlayer3 
     core/core.cpp
     core/library/library_store.cpp
@@ -41,7 +47,10 @@ add_executable(MusicPlayer3
     core/library/scanner.cpp
     core/library/sort_key.cpp
     core/library/query.cpp
+    core/library/playlist.cpp
+    core/library/playqueue.cpp
     apps/windows/main.cpp
+    core/library/stats.cpp
 
 
 
@@ -53,6 +62,7 @@ target_include_directories(MusicPlayer3 PRIVATE
     ${FFMPEG_INCLUDE}
     ${CMAKE_SOURCE_DIR}/third_party/miniaudio   # miniaudio.h 所在目录
     ${CMAKE_SOURCE_DIR}/third_party/sqlite3
+    #${CMAKE_SOURCE_DIR}/third_party/taglib
     ${CMAKE_SOURCE_DIR}/core
     ${CMAKE_SOURCE_DIR}/core/library
 )
@@ -100,6 +110,7 @@ add_executable(metadata_test
 target_include_directories(metadata_test PRIVATE
     ${CMAKE_SOURCE_DIR}/core
     ${CMAKE_SOURCE_DIR}/third_party/doctest
+    #${CMAKE_SOURCE_DIR}/third_party/taglib
 )
 target_link_libraries(metadata_test PRIVATE tag)
 add_test(NAME metadata_test COMMAND metadata_test)
@@ -182,11 +193,83 @@ target_link_libraries(query_test PRIVATE
 )
 add_test(NAME query_test COMMAND query_test)
 
+# ---- playlist 测试 ----
+add_executable(playlist_test
+    core/tests/test_main.cpp
+    core/tests/playlist_test.cpp
+    core/library/playlist.cpp
+    core/library/query.cpp
+    core/library/scanner.cpp
+    core/library/library_store.cpp
+    core/library/schema.cpp
+    core/library/metadata.cpp
+    core/library/fingerprint.cpp
+    core/library/sort_key.cpp
+)
+target_include_directories(playlist_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(playlist_test PRIVATE
+    sqlite3
+    tag
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+add_test(NAME playlist_test COMMAND playlist_test)
 
+# ---- playqueue 测试 ----
+add_executable(playqueue_test
+    core/tests/test_main.cpp
+    core/tests/playqueue_test.cpp
+    core/library/playqueue.cpp
+    core/library/playlist.cpp
+    core/library/query.cpp
+    core/library/scanner.cpp
+    core/library/library_store.cpp
+    core/library/schema.cpp
+    core/library/metadata.cpp
+    core/library/fingerprint.cpp
+    core/library/sort_key.cpp
+)
+target_include_directories(playqueue_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(playqueue_test PRIVATE
+    sqlite3
+    tag
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+add_test(NAME playqueue_test COMMAND playqueue_test)
 
-
-
-
+# ---- stats 测试 ----
+add_executable(stats_test
+    core/tests/test_main.cpp
+    core/tests/stats_test.cpp
+    core/library/stats.cpp
+    core/library/playqueue.cpp
+    core/library/playlist.cpp
+    core/library/query.cpp
+    core/library/scanner.cpp
+    core/library/library_store.cpp
+    core/library/schema.cpp
+    core/library/metadata.cpp
+    core/library/fingerprint.cpp
+    core/library/sort_key.cpp
+)
+target_include_directories(stats_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(stats_test PRIVATE
+    sqlite3
+    tag
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+add_test(NAME stats_test COMMAND stats_test)
 
 
 
@@ -201,4 +284,7 @@ if(MINGW)
 endif()
 if(WIN32)
     target_link_libraries(MusicPlayer3 PRIVATE shell32)
+endif()
+if(WIN32)
+    target_compile_definitions(MusicPlayer3 PRIVATE TAGLIB_STATIC)
 endif()

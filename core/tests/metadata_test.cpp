@@ -118,3 +118,21 @@ TEST_CASE("readMetadata: multi-genre string is split") {
     CHECK(m.genres[1] == "Pop");
     CHECK(m.genres[2] == "Jazz");
 }
+
+TEST_CASE("readMetadata: M4A distinguishes AAC from ALAC") {
+    std::string aacPath = dataPath("aac.m4a");
+    std::string alacPath = dataPath("alac.m4a");
+    if (aacPath.empty() || alacPath.empty()) { MESSAGE("skip: m4a test data missing"); return; }
+
+    TrackMetadata m;
+    REQUIRE(readMetadata(aacPath, m));
+    CHECK(m.codec == "aac");
+    CHECK(m.title == "AAC Test");
+    CHECK(m.duration_ms > 0);
+
+    TrackMetadata m2;
+    REQUIRE(readMetadata(alacPath, m2));
+    CHECK(m2.codec == "alac");
+    CHECK(m2.title == "ALAC Test");
+    CHECK(m2.duration_ms > 0);
+}

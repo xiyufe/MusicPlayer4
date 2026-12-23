@@ -308,3 +308,102 @@ TEST_CASE("scanDirectory: non-suspicious file is skipped") {
     removeTempDir(dir);
     fs::remove(dbPathFs, ec);
 }
+
+TEST_CASE("scanDirectory: same path reused for another known track") {
+    std::string tagged = dataFile("tagged.mp3");
+    std::string untagged = dataFile("untagged.mp3");
+    if (tagged.empty() || untagged.empty()) { MESSAGE("skip"); return; }
+
+    LibraryStore s;
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+
+    auto dir = makeTempDir("scan_reuse_known");
+    auto pathA = dir / "songA.mp3";
+    auto pathB = dir / "songB.mp3";
+    copyFile(tagged, pathA);
+    copyFile(untagged, pathB);
+    std::string rootUtf8 = toUtf8(dir);
+
+    // 第一次扫描：A 和 B 各自入库
+    auto s1 = scanDirectory(s, rootUtf8);
+    CHECK(s1.enumerated == 2);
+    CHECK(s1.inserted == 2);
+    CHECK(s1.failed == 0);
+
+    // 把 songA 的内容换成 songB 的内容（指纹等于 B 的）
+    copyFile(untagged, pathA);
+
+    // 第二次扫描
+    auto s2 = scanDirectory(s, rootUtf8);
+    CHECK(s2.enumerated == 2);
+    CHECK(s2.inserted == 0);
+    // 两条都是 linked：songA 走 reassign 挂到 B 的 track；songB 走 markFilePresent
+    CHECK(s2.linked == 2);
+    CHECK(s2.failed == 0);
+
+    // 库里 2 个 track：A 的 track 已无本地文件，B 的有 2 个（songA + songB）
+    auto tracks = s.listAllTracks();
+    REQUIRE(tracks.size() == 2);
+    int with_file = 0, without_file = 0;
+    for (const auto& t : tracks) {
+        if (t.has_local_file) ++with_file;
+        else ++without_file;
+    }
+    CHECK(with_file == 1);
+    CHECK(without_file == 1);
+
+    removeTempDir(dir);
+}
+
+TEST_CASE("scanDirectory: same path reused for brand-new track") {
+    std::string tagged = dataFile("tagged.mp3");
+    std::string multiGenre = dataFile("multi_genre.mp3");
+    if (tagged.empty() || multiGenre.empty()) { MESSAGE("skip"); return; }
+
+    LibraryStore s;
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+
+    auto dir = makeTempDir("scan_reuse_new");
+    auto pathA = dir / "song.mp3";
+    copyFile(tagged, pathA);
+    std::string rootUtf8 = toUtf8(dir);
+
+    // 第一次扫描：1 个 track（title = "Test Title"）
+    auto s1 = scanDirectory(s, rootUtf8);
+    CHECK(s1.inserted == 1);
+    CHECK(s1.failed == 0);
+
+    // 用 multi_genre.mp3 的内容替换 song.mp3 —— 指纹不同、库里没有
+    copyFile(multiGenre, pathA);
+
+    // 第二次扫描
+    auto s2 = scanDirectory(s, rootUtf8);
+    CHECK(s2.enumerated == 1);
+    CHECK(s2.inserted == 1);      // 新 track
+    CHECK(s2.linked == 0);
+    CHECK(s2.failed == 0);
+
+    // 库里 2 个 track：旧的 has_local_file=0，新的 has_local_file=1
+    auto tracks = s.listAllTracks();
+    REQUIRE(tracks.size() == 2);
+    int with_file = 0, without_file = 0;
+    int64_t new_track_id = -1;
+    for (const auto& t : tracks) {
+        if (t.has_local_file) { ++with_file; new_track_id = t.id; }
+        else ++without_file;
+    }
+    CHECK(with_file == 1);
+    CHECK(without_file == 1);
+    REQUIRE(new_track_id > 0);
+
+    // 新 track 的 file_path 就是 song.mp3（reassign 挂上来的）
+    auto detail = s.getTrackById(new_track_id);
+    REQUIRE(detail.has_value());
+    CHECK(detail->file_path.find("song.mp3") != std::string::npos);
+    // 新 track 的元数据来自 multi_genre.mp3 的内容
+    CHECK(detail->title == "Multi Genre");
+    CHECK(detail->codec == "mp3");
+    CHECK(detail->duration_ms > 0);
+
+    removeTempDir(dir);
+}

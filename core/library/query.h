@@ -40,6 +40,7 @@ struct TrackRow {
     int         bitrate = 0;
     int         has_local_file = 0;
     std::string file_path;     // 主文件路径（present=1 的第一个），无则 ""
+    std::string work_key;
 };
 
 } // namespace core::library

@@ -4,6 +4,8 @@
 #include <taglib/tag.h>
 #include <taglib/tpropertymap.h>
 #include <taglib/audioproperties.h>
+#include <taglib/mp4/mp4file.h>
+#include <taglib/mp4/mp4properties.h>
 
 #include <cctype>
 #include <algorithm>
@@ -62,6 +64,24 @@ std::string codecFromExtension(const std::string& utf8Path) {
     if (ext == ".wav")  return "pcm";
     if (ext.empty()) return "";
     return ext.substr(1);   // 去掉点
+}
+
+// 优先用 TagLib 的内容探测拿具体编码；拿不到则 fallback 到扩展名。
+// 当前只对 MP4 容器做细化（AAC vs ALAC），其他格式扩展名足够。
+std::string detectCodec(TagLib::FileRef& file, const std::string& utf8Path) {
+    if (auto* mp4File = dynamic_cast<TagLib::MP4::File*>(file.file())) {
+        if (auto* mp4Props = mp4File->audioProperties()) {
+            switch (mp4Props->codec()) {
+                case TagLib::MP4::Properties::ALAC:
+                    return "alac";
+                case TagLib::MP4::Properties::AAC:
+                    return "aac";
+                default:
+                    break;   // Unknown —— 落到扩展名兜底
+            }
+        }
+    }
+    return codecFromExtension(utf8Path);
 }
 
 std::string filenameStem(const std::string& utf8Path) {
@@ -216,7 +236,7 @@ bool readMetadata(const std::string& utf8Path, TrackMetadata& out) {
         out.bitrate     = ap->bitrate() * 1000;
     }
 
-    out.codec = codecFromExtension(utf8Path);
+    out.codec = detectCodec(file, utf8Path);
 
     // ---------- 兜底 ----------
     if (out.title.empty()) out.title = filenameStem(utf8Path);

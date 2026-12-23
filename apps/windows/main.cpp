@@ -62,9 +62,27 @@ void printUsage() {
         "  MusicPlayer3 --remove-folder <dir>               删除曲库根目录\n"
         "  MusicPlayer3 --folders                           列出曲库根目录\n"
         "  MusicPlayer3 --scan-library                      扫描所有勾选的曲库根目录\n"
+        "  MusicPlayer3 --playlists                         列出播放列表\n"
+        "  MusicPlayer3 --playlist-create <name> [desc]     创建播放列表\n"
+        "  MusicPlayer3 --playlist-delete <id>              删除播放列表\n"
+        "  MusicPlayer3 --playlist-rename <id> <name>       改名\n"
+        "  MusicPlayer3 --playlist-show <id>                列出播放列表条目\n"
+        "  MusicPlayer3 --playlist-add <pid> <track_id>     往末尾追加曲目\n"
+        "  MusicPlayer3 --playlist-remove-item <item_id>    移除条目\n"
+        "  MusicPlayer3 --queue                             查看播放队列\n"
+        "  MusicPlayer3 --queue-add <track_id> [origin]     加入队列尾（origin 默认 user）\n"
+        "  MusicPlayer3 --queue-remove <uid>                移除条目（uid 从 --queue 输出复制）\n"
+        "  MusicPlayer3 --queue-clear                       清空队列\n"
+        "  MusicPlayer3 --queue-current <uid> <pos_ms>      设置当前播放位置\n"
+        "  MusicPlayer3 --rate <track_id> <0-5>             设置评分\n"
+        "  MusicPlayer3 --rating <track_id>                 查询评分\n"
+        "  MusicPlayer3 --record-play <track_id> <ms>       记录一次播放\n"
+        "  MusicPlayer3 --history [limit]                   播放历史\n"
+        "  MusicPlayer3 --top-played [limit]                播放次数排行\n"
+        "  MusicPlayer3 --stats                             统计摘要\n"
         "\n"
         "选项：\n"
-        "  --db <path>                        指定数据库文件（默认 musicplayer3.db）\n"
+        "  --db <path>                                      指定数据库文件（默认 musicplayer3.db）\n"
     );
 }
 
@@ -187,8 +205,8 @@ int runList(const std::string& dbPath) {
     std::printf("曲目（%zu）：\n", tracks.size());
     for (size_t i = 0; i < tracks.size(); ++i) {
         const auto& t = tracks[i];
-        std::printf("  %3zu. %s — %s [%s] (%s)",
-                    i + 1,
+        std::printf("  id=%lld  %s — %s [%s] (%s)",
+                    static_cast<long long>(t.id),
                     t.title.c_str(),
                     t.artist_name.c_str(),
                     t.album_title.c_str(),
@@ -237,13 +255,268 @@ int runSearch(const std::string& dbPath, const std::string& kw) {
     std::printf("搜索 \"%s\"（%zu 条结果）：\n", kw.c_str(), hits.size());
     for (size_t i = 0; i < hits.size(); ++i) {
         const auto& t = hits[i];
-        std::printf("  %3zu. %s — %s [%s] (%s)\n",
-                    i + 1,
+        std::printf("  id=%lld  %s — %s [%s] (%s)",
+                    static_cast<long long>(t.id),
                     t.title.c_str(),
                     t.artist_name.c_str(),
                     t.album_title.c_str(),
                     formatDuration(t.duration_ms).c_str());
     }
+    return 0;
+}
+
+int runPlaylists(const std::string& dbPath) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+
+    auto pls = store.listPlaylists();
+    std::printf("播放列表（%zu）：\n", pls.size());
+    for (const auto& p : pls) {
+        std::printf("  id=%lld  %s  [%d 首]",
+                    static_cast<long long>(p.id),
+                    p.name.c_str(), p.item_count);
+        if (!p.description.empty()) {
+            std::printf("  — %s", p.description.c_str());
+        }
+        std::printf("\n");
+    }
+    return 0;
+}
+
+int runPlaylistCreate(const std::string& dbPath, const std::string& name,
+                      const std::string& desc) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    int64_t id = store.createPlaylist(name, desc);
+    if (id < 0) {
+        std::fprintf(stderr, "创建失败\n");
+        return 3;
+    }
+    std::printf("已创建播放列表：id=%lld  %s\n",
+                static_cast<long long>(id), name.c_str());
+    return 0;
+}
+
+int runPlaylistDelete(const std::string& dbPath, int64_t id) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    store.deletePlaylist(id);
+    std::printf("已删除播放列表：id=%lld\n", static_cast<long long>(id));
+    return 0;
+}
+
+int runPlaylistRename(const std::string& dbPath, int64_t id, const std::string& name) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    store.renamePlaylist(id, name);
+    std::printf("已改名：id=%lld -> %s\n",
+                static_cast<long long>(id), name.c_str());
+    return 0;
+}
+
+int runPlaylistShow(const std::string& dbPath, int64_t id) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+
+    auto items = store.listPlaylistItems(id);
+    std::printf("播放列表 id=%lld 的条目（%zu）：\n",
+                static_cast<long long>(id), items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        std::printf("  %3zu. item_id=%lld  ", i + 1,
+                    static_cast<long long>(it.id));
+        if (it.track_id < 0) {
+            std::printf("[缺失] %s", it.ref_file_name.c_str());
+        } else {
+            std::printf("%s — %s [%s] (%s)",
+                        it.title.c_str(),
+                        it.artist_name.c_str(),
+                        it.album_title.c_str(),
+                        formatDuration(it.duration_ms).c_str());
+            if (!it.has_local_file) std::printf("  [缺文件]");
+        }
+        std::printf("\n");
+    }
+    return 0;
+}
+
+int runPlaylistAdd(const std::string& dbPath, int64_t playlist_id, int64_t track_id) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    int64_t item_id = store.addTrackToPlaylist(playlist_id, track_id);
+    if (item_id < 0) {
+        std::fprintf(stderr, "添加失败（playlist=%lld, track=%lld）\n",
+                     static_cast<long long>(playlist_id),
+                     static_cast<long long>(track_id));
+        return 3;
+    }
+    std::printf("已添加：item_id=%lld\n", static_cast<long long>(item_id));
+    return 0;
+}
+
+int runPlaylistRemoveItem(const std::string& dbPath, int64_t item_id) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    store.removePlaylistItem(item_id);
+    std::printf("已移除 item_id=%lld\n", static_cast<long long>(item_id));
+    return 0;
+}
+
+int runQueue(const std::string& dbPath) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+
+    auto items = store.getQueueItems();
+    auto cur = store.getQueueCurrent();
+
+    std::printf("播放队列（%zu 条）：\n", items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& q = items[i];
+        bool isCurrent = (!cur.uid.empty() && cur.uid == q.uid);
+        std::printf("  %s %2zu. uid=%s  [%s]  ",
+                    isCurrent ? ">" : " ",
+                    i + 1,
+                    q.uid.c_str(),
+                    q.origin.c_str());
+        if (q.track_id < 0) {
+            std::printf("[缺失] %s", q.source_path.c_str());
+        } else {
+            std::printf("%s — %s [%s] (%s)",
+                        q.title.c_str(),
+                        q.artist_name.c_str(),
+                        q.album_title.c_str(),
+                        formatDuration(q.duration_ms).c_str());
+            if (!q.has_local_file) std::printf("  [缺文件]");
+        }
+        if (isCurrent) std::printf("  @%lldms", static_cast<long long>(cur.position_ms));
+        std::printf("\n");
+    }
+    return 0;
+}
+
+int runQueueAdd(const std::string& dbPath, int64_t track_id,
+                const std::string& origin) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    int64_t id = store.addToQueue(track_id, origin);
+    if (id < 0) {
+        std::fprintf(stderr, "加入队列失败\n");
+        return 3;
+    }
+    std::printf("已加入队列：queue_id=%lld\n", static_cast<long long>(id));
+    return 0;
+}
+
+int runQueueRemove(const std::string& dbPath, const std::string& uid) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    store.removeFromQueue(uid);
+    std::printf("已移除队列条目：%s\n", uid.c_str());
+    return 0;
+}
+
+int runQueueClear(const std::string& dbPath) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    store.clearQueue();
+    std::printf("已清空队列\n");
+    return 0;
+}
+
+int runQueueSetCurrent(const std::string& dbPath, const std::string& uid,
+                       int64_t pos_ms) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    store.setQueueCurrent(uid, pos_ms);
+    std::printf("已设置 current：uid=%s  position=%lldms\n",
+                uid.c_str(), static_cast<long long>(pos_ms));
+    return 0;
+}
+
+int runSetRating(const std::string& dbPath, int64_t track_id, int rating) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    auto track = store.getTrackById(track_id);
+    if (!track) {
+        std::fprintf(stderr, "track %lld 不存在\n", static_cast<long long>(track_id));
+        return 3;
+    }
+    store.setTrackRating(track->work_key, rating);
+    std::printf("已设置评分：%s — %s  = %d 星\n",
+                track->title.c_str(), track->artist_name.c_str(), rating);
+    return 0;
+}
+
+int runGetRating(const std::string& dbPath, int64_t track_id) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    auto track = store.getTrackById(track_id);
+    if (!track) {
+        std::fprintf(stderr, "track %lld 不存在\n", static_cast<long long>(track_id));
+        return 3;
+    }
+    int rating = store.getTrackRating(track->work_key);
+    std::printf("评分：%s — %s  = %d 星\n",
+                track->title.c_str(), track->artist_name.c_str(), rating);
+    return 0;
+}
+
+int runRecordPlay(const std::string& dbPath, int64_t track_id, int64_t played_ms) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    store.recordPlay(track_id, played_ms);
+    std::printf("已记录：track=%lld, played_ms=%lld\n",
+                static_cast<long long>(track_id),
+                static_cast<long long>(played_ms));
+    return 0;
+}
+
+int runHistory(const std::string& dbPath, int limit) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    auto h = store.listPlayHistory(limit);
+    std::printf("播放历史（最近 %zu 条）：\n", h.size());
+    for (size_t i = 0; i < h.size(); ++i) {
+        const auto& r = h[i];
+        std::printf("  %2zu. %s — %s  (%s)%s\n",
+                    i + 1,
+                    r.title_snapshot.c_str(),
+                    r.artist_snapshot.c_str(),
+                    formatDuration(r.played_ms).c_str(),
+                    r.counted ? " [counted]" : "");
+    }
+    return 0;
+}
+
+int runTopPlayed(const std::string& dbPath, int limit) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    auto top = store.getTopPlayed(limit);
+    std::printf("播放次数排行（Top %zu）：\n", top.size());
+    for (size_t i = 0; i < top.size(); ++i) {
+        const auto& r = top[i];
+        // stats_key 的格式是 "artist\x1ftitle"，显示时替换分隔符
+        std::string display = r.stats_key;
+        for (auto& c : display) {
+            if (c == '\x1f') { display = display.substr(0, display.find('\x1f')) + " — " + display.substr(display.find('\x1f') + 1); break; }
+        }
+        std::printf("  %2zu. %s  [%lld 次, %s]\n",
+                    i + 1,
+                    display.c_str(),
+                    static_cast<long long>(r.play_count),
+                    formatDuration(r.total_played_ms).c_str());
+    }
+    return 0;
+}
+
+int runStats(const std::string& dbPath) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+    auto sum = store.getStatsSummary();
+    std::printf("曲库统计：\n");
+    std::printf("  总播放次数：%lld\n", static_cast<long long>(sum.total_plays));
+    std::printf("  总收听时长：%s\n", formatDuration(sum.total_played_ms).c_str());
+    std::printf("  总曲目数：  %lld\n", static_cast<long long>(sum.total_tracks));
     return 0;
 }
 
@@ -330,6 +603,68 @@ int main(int argc, char** argv) {
         }
         return runScan(dbPath, rest[1]);
     }
+    if (cmd == "--playlists")        return runPlaylists(dbPath);
+    if (cmd == "--playlist-create") {
+        if (rest.size() < 2) { std::fprintf(stderr, "用法：--playlist-create <name> [desc]\n"); return 1; }
+        std::string desc = (rest.size() >= 3) ? rest[2] : "";
+        return runPlaylistCreate(dbPath, rest[1], desc);
+    }
+    if (cmd == "--playlist-delete") {
+        if (rest.size() < 2) { std::fprintf(stderr, "用法：--playlist-delete <id>\n"); return 1; }
+        return runPlaylistDelete(dbPath, std::stoll(rest[1]));
+    }
+    if (cmd == "--playlist-rename") {
+        if (rest.size() < 3) { std::fprintf(stderr, "用法：--playlist-rename <id> <name>\n"); return 1; }
+        return runPlaylistRename(dbPath, std::stoll(rest[1]), rest[2]);
+    }
+    if (cmd == "--playlist-show") {
+        if (rest.size() < 2) { std::fprintf(stderr, "用法：--playlist-show <id>\n"); return 1; }
+        return runPlaylistShow(dbPath, std::stoll(rest[1]));
+    }
+    if (cmd == "--playlist-add") {
+        if (rest.size() < 3) { std::fprintf(stderr, "用法：--playlist-add <pid> <track_id>\n"); return 1; }
+        return runPlaylistAdd(dbPath, std::stoll(rest[1]), std::stoll(rest[2]));
+    }
+    if (cmd == "--playlist-remove-item") {
+        if (rest.size() < 2) { std::fprintf(stderr, "用法：--playlist-remove-item <item_id>\n"); return 1; }
+        return runPlaylistRemoveItem(dbPath, std::stoll(rest[1]));
+    }
+    if (cmd == "--queue")        return runQueue(dbPath);
+    if (cmd == "--queue-add") {
+        if (rest.size() < 2) { std::fprintf(stderr, "用法：--queue-add <track_id> [origin]\n"); return 1; }
+        std::string origin = (rest.size() >= 3) ? rest[2] : "user";
+        return runQueueAdd(dbPath, std::stoll(rest[1]), origin);
+    }
+    if (cmd == "--queue-remove") {
+        if (rest.size() < 2) { std::fprintf(stderr, "用法：--queue-remove <uid>\n"); return 1; }
+        return runQueueRemove(dbPath, rest[1]);
+    }
+    if (cmd == "--queue-clear")  return runQueueClear(dbPath);
+    if (cmd == "--queue-current") {
+        if (rest.size() < 3) { std::fprintf(stderr, "用法：--queue-current <uid> <pos_ms>\n"); return 1; }
+        return runQueueSetCurrent(dbPath, rest[1], std::stoll(rest[2]));
+    }
+    if (cmd == "--rate") {
+        if (rest.size() < 3) { std::fprintf(stderr, "用法：--rate <track_id> <0-5>\n"); return 1; }
+        return runSetRating(dbPath, std::stoll(rest[1]), std::stoi(rest[2]));
+    }
+    if (cmd == "--rating") {
+        if (rest.size() < 2) { std::fprintf(stderr, "用法：--rating <track_id>\n"); return 1; }
+        return runGetRating(dbPath, std::stoll(rest[1]));
+    }
+    if (cmd == "--record-play") {
+        if (rest.size() < 3) { std::fprintf(stderr, "用法：--record-play <track_id> <ms>\n"); return 1; }
+        return runRecordPlay(dbPath, std::stoll(rest[1]), std::stoll(rest[2]));
+    }
+    if (cmd == "--history") {
+        int limit = (rest.size() >= 2) ? std::stoi(rest[1]) : 100;
+        return runHistory(dbPath, limit);
+    }
+    if (cmd == "--top-played") {
+        int limit = (rest.size() >= 2) ? std::stoi(rest[1]) : 20;
+        return runTopPlayed(dbPath, limit);
+    }
+    if (cmd == "--stats") return runStats(dbPath);
     if (cmd == "--list")    return runList(dbPath);
     if (cmd == "--albums")  return runAlbums(dbPath);
     if (cmd == "--artists") return runArtists(dbPath);

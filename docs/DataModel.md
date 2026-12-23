@@ -260,6 +260,10 @@ CREATE INDEX idx_items_sync     ON playlist_items(updated_at);
 --这首歌在哪些播放列表里
 CREATE INDEX idx_items_track ON playlist_items(track_id)
     WHERE deleted_at IS NULL AND track_id IS NOT NULL;
+
+--这首歌在一个播放列表里只能出现一次
+CREATE UNIQUE INDEX idx_items_unique_track ON playlist_items(playlist_id, track_id)
+    WHERE track_id IS NOT NULL AND deleted_at IS NULL;
 ```
 
 缺失标记：曲库没有文件时兜底显示的行灰显；每次打开某个播放列表时，检查是否有缺失的曲目，有就拿 ref_fingerprint 找对应的 tracks.fingerprint ,匹配上就填上 track_id。
@@ -462,7 +466,7 @@ SELECT s.stats_key,
        SUM(s.total_played_ms) AS total_played_ms
 FROM play_stats s
 GROUP BY s.stats_key, s.identified
-HAVING SUM(s.play_count) > 0;
+HAVING SUM(total_played_ms) > 0
 ```
 
 ### 1.11 搜索：先用 LIKE，不用 FTS5
@@ -1170,7 +1174,7 @@ FROM play_stats s
 LEFT JOIN stats_hidden h ON h.stats_key = s.stats_key
 WHERE h.stats_key IS NULL  -- 排除已隐藏的条目
 GROUP BY s.stats_key, s.identified
-HAVING SUM(s.play_count) > 0;
+HAVING SUM(total_played_ms) > 0
 ```
 
 ### 2.3 关联逻辑

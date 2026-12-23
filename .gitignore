@@ -2,25 +2,6 @@
 build/
 
 
-# ---- Compiled / binary artifacts ----
-*.o
-*.obj
-*.a
-*.lib
-*.so
-*.so.*
-*.dylib
-*.dll
-*.exp
-*.pdb
-*.ilk
-*.exe
-*.out
-*.app
-*.apk
-*.aab
-*.aar
-*.jar
 
 
 # ---- IDE / editor ----
@@ -32,6 +13,12 @@ build/
 *.mp3
 *.wav
 code.cpp
+library.db
+
+
+third_party/rust-toolchain/
+third_party/src/
+third_party/utf8proc/
 
 
 # ---- Vendored prebuilt FFmpeg (audio-only build) ----
@@ -39,4 +26,8 @@ code.cpp
 # pkg-config path need the headers and import libraries to compile, so a clone
 # without them cannot be built.  The rules above would drop the DLLs and the
 # MinGW import libraries, so re-include them explicitly.
-!third_party/ffmpeg-9.1-audio
+#!third_party/doctest/
+#!third_party/ffmpeg-audio/
+#!third_party/miniaudio/
+#!third_party/sqlite3/
+#!third_party/taglib/

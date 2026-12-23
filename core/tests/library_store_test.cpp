@@ -1,5 +1,5 @@
 #include <doctest.h>
-
+#include "library/schema.h"
 #include "library/library_store.h"
 
 #include <ctime>
@@ -21,25 +21,20 @@ std::string makeTempDbPath(const char* stem) {
 
 } // namespace
 
-TEST_CASE("open :memory: creates schema v1") {
+TEST_CASE("open :memory: creates latest schema") {
     LibraryStore s;
     CHECK(s.open(":memory:") == StoreError::Ok);
     CHECK(s.isOpen());
-    CHECK(s.schemaVersion() == 1);
+    CHECK(s.schemaVersion() == schema::kLatestVersion);
 
     for (const char* t : {"artists", "genres", "albums", "tracks",
                           "track_files", "track_artists", "track_genres",
-                          "library_folders", "schema_version"}) {
+                          "library_folders", "schema_version",
+                          "playlists", "playlist_items",
+                          "play_queue", "play_queue_sources", "play_queue_meta",
+                          "track_ratings", "play_history", "play_stats"}) {
         INFO("table should exist: " << t);
         CHECK(s.hasTable(t));
-    }
-
-    // 这些表要到 v2/v3 才有
-    for (const char* t : {"playlists", "playlist_items", "play_queue",
-                          "play_queue_sources", "play_queue_meta",
-                          "track_ratings", "play_history", "play_stats"}) {
-        INFO("table must NOT exist in v1: " << t);
-        CHECK_FALSE(s.hasTable(t));
     }
 }
 
@@ -57,12 +52,12 @@ TEST_CASE("reopen same file does not re-migrate") {
     {
         LibraryStore s;
         CHECK(s.open(path.c_str()) == StoreError::Ok);
-        CHECK(s.schemaVersion() == 1);
+        CHECK(s.schemaVersion() == schema::kLatestVersion);
     }
     {
         LibraryStore s;
         CHECK(s.open(path.c_str()) == StoreError::Ok);
-        CHECK(s.schemaVersion() == 1);   // 不重复迁移，版本仍是 1
+        CHECK(s.schemaVersion() == schema::kLatestVersion);   // 不重复迁移，版本仍是 1
         CHECK(s.hasTable("tracks"));
     }
 
@@ -73,9 +68,9 @@ TEST_CASE("reopen same file does not re-migrate") {
 TEST_CASE("open twice on same instance closes previous") {
     LibraryStore s;
     CHECK(s.open(":memory:") == StoreError::Ok);
-    CHECK(s.schemaVersion() == 1);
+    CHECK(s.schemaVersion() == schema::kLatestVersion);
     CHECK(s.open(":memory:") == StoreError::Ok);
-    CHECK(s.schemaVersion() == 1);
+    CHECK(s.schemaVersion() == schema::kLatestVersion);
 }
 
 TEST_CASE("open nonexistent directory fails cleanly") {

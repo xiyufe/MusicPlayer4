@@ -128,6 +128,127 @@ CREATE TABLE library_folders (
     return exec(db, sql);
 }
 
+bool migrateV2(sqlite3* db) {
+    const char* sql = R"SQL(
+CREATE TABLE playlists (
+    id          INTEGER PRIMARY KEY,
+    uid         TEXT    NOT NULL UNIQUE,
+    name        TEXT    NOT NULL,
+    description TEXT,
+    kind        TEXT    NOT NULL DEFAULT 'manual',
+    smart_query TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    updated_by  TEXT    NOT NULL,
+    deleted_at  INTEGER
+);
+
+CREATE TABLE playlist_items (
+    id              INTEGER PRIMARY KEY,
+    uid             TEXT    NOT NULL UNIQUE,
+    playlist_id     INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    order_key       INTEGER NOT NULL,
+    track_id        INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+    ref_fingerprint TEXT,
+    ref_file_name   TEXT,
+    added_at        INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    updated_by      TEXT    NOT NULL,
+    deleted_at      INTEGER
+);
+
+CREATE INDEX idx_items_playlist ON playlist_items(playlist_id, order_key)
+    WHERE deleted_at IS NULL;
+CREATE INDEX idx_items_sync     ON playlist_items(updated_at);
+CREATE INDEX idx_items_track    ON playlist_items(track_id)
+    WHERE deleted_at IS NULL AND track_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_items_unique_track ON playlist_items(playlist_id, track_id)
+    WHERE track_id IS NOT NULL AND deleted_at IS NULL;
+)SQL";
+    return exec(db, sql);
+}
+
+bool migrateV3(sqlite3* db) {
+    const char* sql = R"SQL(
+CREATE TABLE play_queue (
+    id        INTEGER PRIMARY KEY,
+    uid       TEXT    NOT NULL UNIQUE,
+    order_key INTEGER NOT NULL,
+    track_id  INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+    origin    TEXT    NOT NULL CHECK (origin IN ('user','play_next','context','shuffle')),
+    added_at  INTEGER NOT NULL
+);
+CREATE INDEX idx_play_queue_order ON play_queue(order_key ASC);
+
+CREATE TABLE play_queue_sources (
+    entry_uid TEXT PRIMARY KEY REFERENCES play_queue(uid) ON DELETE CASCADE,
+    path      TEXT NOT NULL
+);
+
+CREATE TABLE play_queue_meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT    NOT NULL,
+    position_ms INTEGER NOT NULL DEFAULT 0
+);
+)SQL";
+    return exec(db, sql);
+}
+
+bool migrateV4(sqlite3* db) {
+    const char* sql = R"SQL(
+CREATE TABLE track_ratings (
+    id         INTEGER PRIMARY KEY,
+    work_key   TEXT    NOT NULL UNIQUE,
+    rating     INTEGER NOT NULL CHECK (rating BETWEEN 0 AND 5),
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT    NOT NULL
+);
+CREATE INDEX idx_ratings_sync ON track_ratings(updated_at);
+
+CREATE TABLE play_history (
+    uid             TEXT    NOT NULL UNIQUE,
+    work_key        TEXT,
+    played_at       INTEGER NOT NULL,
+    played_ms       INTEGER NOT NULL,
+    title_snapshot  TEXT,
+    artist_snapshot TEXT,
+    device_id       TEXT    NOT NULL,
+    counted         INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    updated_by      TEXT    NOT NULL
+);
+CREATE INDEX idx_history_time ON play_history(played_at DESC);
+CREATE INDEX idx_history_work ON play_history(work_key, played_at DESC)
+    WHERE work_key IS NOT NULL;
+CREATE INDEX idx_history_sync ON play_history(updated_at);
+
+CREATE TABLE play_stats (
+    stats_key       TEXT    NOT NULL,
+    device_id       TEXT    NOT NULL,
+    identified      INTEGER NOT NULL DEFAULT 1,
+    play_count      INTEGER NOT NULL DEFAULT 0,
+    total_played_ms INTEGER NOT NULL DEFAULT 0,
+    last_played_at  INTEGER,
+    title_snapshot  TEXT,
+    artist_snapshot TEXT,
+    updated_at      INTEGER NOT NULL,
+    updated_by      TEXT    NOT NULL,
+    CHECK (identified IN (0, 1)),
+    PRIMARY KEY (stats_key, device_id)
+);
+
+CREATE VIEW v_stats AS
+SELECT s.stats_key,
+       s.identified,
+       SUM(s.play_count)      AS play_count,
+       SUM(s.total_played_ms) AS total_played_ms
+FROM play_stats s
+GROUP BY s.stats_key, s.identified
+HAVING SUM(s.total_played_ms) > 0;
+)SQL";
+    return exec(db, sql);
+}
+
 // 在当前事务里插一行 schema_version
 bool recordVersion(sqlite3* db, int version) {
     sqlite3_stmt* stmt = nullptr;
@@ -198,8 +319,18 @@ bool applyMigrations(sqlite3* db) {
         if (!runMigration(db, 1, migrateV1)) return false;
         current = 1;
     }
-    // if (current < 2) { ...; current = 2; }
-    // if (current < 3) { ...; current = 3; }
+    if (current < 2) {
+        if (!runMigration(db, 2, migrateV2)) return false;
+        current = 2;
+    }
+    if (current < 3) {
+        if (!runMigration(db, 3, migrateV3)) return false;
+        current = 3;
+    }
+    if (current < 4) {
+        if (!runMigration(db, 4, migrateV4)) return false;
+        current = 4;
+    }
 
     return current >= kLatestVersion;
 }

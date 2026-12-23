@@ -31,7 +31,8 @@ constexpr const char* kTrackSelectCols =
     "t.has_local_file, "
     "COALESCE((SELECT tf.file_path FROM track_files tf "
     "          WHERE tf.track_id = t.id AND tf.present = 1 "
-    "          ORDER BY tf.file_path LIMIT 1), '')";
+    "          ORDER BY tf.file_path LIMIT 1), ''), "
+    "COALESCE(t.work_key, '')";
 
 TrackRow readTrackRow(sqlite3_stmt* stmt) {
     TrackRow r;
@@ -51,6 +52,7 @@ TrackRow readTrackRow(sqlite3_stmt* stmt) {
     r.bitrate = sqlite3_column_int(stmt, 13);
     r.has_local_file = sqlite3_column_int(stmt, 14);
     colText(&r.file_path, stmt, 15);
+    colText(&r.work_key, stmt, 16);
     return r;
 }
 

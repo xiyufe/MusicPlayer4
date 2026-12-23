@@ -1,6 +1,9 @@
 #pragma once
 
 #include "query.h"
+#include "playlist.h"
+#include "playqueue.h"
+#include "stats.h"
 
 #include <cstdint>
 #include <mutex>
@@ -139,6 +142,14 @@ public:
                          int64_t file_mtime,
                          int64_t fp_verified_at);
 
+    // 把已有 track_files 行的 track_id 改成 new_track_id，并刷新 size/mtime/fp_verified_at。
+    // 用于"同一路径的内容变了"场景：把文件挂到新指纹命中的 track（或新建 track）上。
+    void reassignTrackFile(int64_t track_file_id,
+                           int64_t new_track_id,
+                           int64_t file_size,
+                           int64_t file_mtime,
+                           int64_t fp_verified_at);
+
     // ---------- Track 关联 ----------
     void insertTrackArtist(int64_t track_id, int64_t artist_id,
                            const std::string& role = "main", int position = 0);
@@ -187,6 +198,74 @@ public:
 
     // 单条曲目详情
     std::optional<TrackRow> getTrackById(int64_t track_id);
+
+    // ---------- Playlists (schema v2) ----------
+    // 创建 manual 播放列表。name 空返回 -1。
+    int64_t createPlaylist(const std::string& name,
+                           const std::string& description);
+
+    // 软删除：playlists 和它的 playlist_items 一起标 deleted_at。
+    void deletePlaylist(int64_t playlist_id);
+
+    // 改名。空名 / 已删除的 playlist 静默 no-op。
+    void renamePlaylist(int64_t playlist_id, const std::string& new_name);
+
+    // 列表：按 updated_at DESC。不含已删除的。
+    std::vector<PlaylistInfo> listPlaylists();
+
+    // 某个 playlist 的条目：按 order_key 排序。不含已删除的条目。
+    std::vector<PlaylistItemRow> listPlaylistItems(int64_t playlist_id);
+
+    // 往末尾追加一个 track 条目。返回 item id 或 -1。
+    int64_t addTrackToPlaylist(int64_t playlist_id, int64_t track_id);
+
+    // 软删除一个条目（item.uid 不变，之后不出现在列表里）
+    void removePlaylistItem(int64_t item_id);
+
+    // ---------- Play queue (schema v3) ----------
+    // 往队尾追加。origin 必须是 "user"|"play_next"|"context"|"shuffle"，非法返回 -1。
+    // track_id 必须存在于 tracks 表，否则返回 -1。
+    int64_t addToQueue(int64_t track_id, const std::string& origin = "user");
+
+    // 按 order_key 升序返回所有队列条目
+    std::vector<PlayQueueItem> getQueueItems();
+
+    // 移除一个条目（物理删除）。若它正好是 current，则同时清除 current。
+    void removeFromQueue(const std::string& entry_uid);
+
+    // 清空整个队列（物理删除）+ 清除 current
+    void clearQueue();
+
+    // 设置当前位置。uid 空字符串等价于 clearQueueCurrent。
+    void setQueueCurrent(const std::string& entry_uid, int64_t position_ms);
+
+    // 清除 current（保留队列条目）
+    void clearQueueCurrent();
+
+    // 查询当前播放位置
+    PlayQueueCurrent getQueueCurrent();
+
+    // ---------- Ratings (schema v4) ----------
+    // 返回 0 表示未评分（无行 / 评分被清零）；work_key 为空返回 0。
+    int  getTrackRating(const std::string& work_key);
+    // rating 必须在 [0, 5]；非法静默忽略。0 是"清除评分"的一次带时间戳写入。
+    void setTrackRating(const std::string& work_key, int rating);
+
+    // ---------- Play history + stats (schema v4) ----------
+    // 记录一次播放。内部读 tracks 拿 work_key / title / duration 决定 counted；
+    // 同一事务里写 play_history + UPSERT play_stats。
+    // played_ms <= 0 或 track 不存在 / work_key 为空时静默跳过。
+    void recordPlay(int64_t track_id, int64_t played_ms);
+
+    // 播放历史，按 played_at DESC 排序
+    std::vector<PlayHistoryRow> listPlayHistory(int limit = 100, int offset = 0);
+
+    // 播放次数排行：identified = 1 且 play_count > 0，按 play_count DESC
+    std::vector<PlayStatsRow> getTopPlayed(int limit = 20);
+
+    // 汇总：总次数 / 总时长 / 总曲数（都从 v_stats 取）
+    PlayStatsSummary getStatsSummary();
+
 
 private:
     sqlite3* db_ = nullptr;

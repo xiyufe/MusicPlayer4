@@ -502,6 +502,27 @@ void LibraryStore::markFilePresent(int64_t track_file_id,
     s.exec();
 }
 
+void LibraryStore::reassignTrackFile(int64_t track_file_id,
+                                     int64_t new_track_id,
+                                     int64_t file_size,
+                                     int64_t file_mtime,
+                                     int64_t fp_verified_at) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!db_) return;
+
+    Stmt s(db_,
+        "UPDATE track_files SET track_id = ?, present = 1, file_size = ?, "
+        "file_mtime = ?, fp_verified_at = ? WHERE id = ?;");
+    if (!s.valid()) return;
+    s.bind(1, new_track_id);
+    s.bind(2, file_size);
+    s.bind(3, file_mtime);
+    if (fp_verified_at >= 0) s.bind(4, fp_verified_at);
+    else                     s.bindNull(4);
+    s.bind(5, track_file_id);
+    s.exec();
+}
+
 // ============================================================
 // Track 关联
 // ============================================================
