@@ -80,6 +80,7 @@ void printUsage() {
         "  MusicPlayer3 --history [limit]                   播放历史\n"
         "  MusicPlayer3 --top-played [limit]                播放次数排行\n"
         "  MusicPlayer3 --stats                             统计摘要\n"
+        "  MusicPlayer3 --reconcile [playlist_id]            从 ref_fingerprint 解析缺失的 track_id\n"
         "\n"
         "选项：\n"
         "  --db <path>                                      指定数据库文件（默认 musicplayer3.db）\n"
@@ -362,6 +363,24 @@ int runPlaylistRemoveItem(const std::string& dbPath, int64_t item_id) {
     return 0;
 }
 
+int runReconcile(const std::string& dbPath, int64_t playlist_id) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+
+    core::library::ReconcileStats stats;
+    if (playlist_id < 0) {
+        stats = store.reconcileAllPlaylistItems();
+        std::printf("resolve 所有播放列表：\n");
+    } else {
+        stats = store.reconcilePlaylistItems(playlist_id);
+        std::printf("resolve 播放列表 %lld：\n", static_cast<long long>(playlist_id));
+    }
+    std::printf("  扫描：%d 条\n", stats.scanned);
+    std::printf("  解析成功：%d 条\n", stats.resolved);
+    std::printf("  仍未解析：%d 条\n", stats.unresolved);
+    return 0;
+}
+
 int runQueue(const std::string& dbPath) {
     core::library::LibraryStore store;
     if (!openStore(store, dbPath)) return 2;
@@ -379,7 +398,7 @@ int runQueue(const std::string& dbPath) {
                     q.uid.c_str(),
                     q.origin.c_str());
         if (q.track_id < 0) {
-            std::printf("[缺失] %s", q.source_path.c_str());
+            std::printf("[文件缺失]");
         } else {
             std::printf("%s — %s [%s] (%s)",
                         q.title.c_str(),
@@ -628,6 +647,14 @@ int main(int argc, char** argv) {
     if (cmd == "--playlist-remove-item") {
         if (rest.size() < 2) { std::fprintf(stderr, "用法：--playlist-remove-item <item_id>\n"); return 1; }
         return runPlaylistRemoveItem(dbPath, std::stoll(rest[1]));
+    }
+    if (cmd == "--reconcile") {
+        int64_t pid = (rest.size() >= 2) ? std::stoll(rest[1]) : -1;
+        return runReconcile(dbPath, pid);
+    }
+    if (cmd == "--reconcile") {
+        int64_t pid = (rest.size() >= 2) ? std::stoll(rest[1]) : -1;
+        return runReconcile(dbPath, pid);
     }
     if (cmd == "--queue")        return runQueue(dbPath);
     if (cmd == "--queue-add") {

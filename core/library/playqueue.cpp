@@ -112,13 +112,11 @@ std::vector<PlayQueueItem> LibraryStore::getQueueItems() {
         "  q.origin, q.added_at, "
         "  COALESCE(t.title, ''), COALESCE(ar.name, ''), "
         "  COALESCE(al.title, ''), COALESCE(t.duration_ms, 0), "
-        "  COALESCE(t.has_local_file, 0), "
-        "  COALESCE(s.path, '') "
+        "  COALESCE(t.has_local_file, 0) "
         "FROM play_queue q "
         "LEFT JOIN tracks t ON t.id = q.track_id "
         "LEFT JOIN artists ar ON ar.id = t.primary_artist_id "
         "LEFT JOIN albums al ON al.id = t.album_id "
-        "LEFT JOIN play_queue_sources s ON s.entry_uid = q.uid "
         "ORDER BY q.order_key;";
 
     sqlite3_stmt* stmt = nullptr;
@@ -140,7 +138,6 @@ std::vector<PlayQueueItem> LibraryStore::getQueueItems() {
         colText(&r.album_title, stmt, 8);
         r.duration_ms = sqlite3_column_int64(stmt, 9);
         r.has_local_file = sqlite3_column_int(stmt, 10);
-        colText(&r.source_path, stmt, 11);
         out.push_back(std::move(r));
     }
     sqlite3_finalize(stmt);
@@ -153,32 +150,51 @@ void LibraryStore::removeFromQueue(const std::string& entry_uid) {
     if (entry_uid.empty()) return;
 
     sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+    bool ok = true;
 
-    // 1. 删条目（play_queue_sources 通过 ON DELETE CASCADE 自动删）
     {
         sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db_,
-                "DELETE FROM play_queue WHERE uid = ?;",
-                -1, &stmt, nullptr) == SQLITE_OK) {
+        const char* sql = "DELETE FROM play_queue WHERE uid = ?;";
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            std::fprintf(stderr, "removeFromQueue prepare (queue): %s\n",
+                         sqlite3_errmsg(db_));
+            ok = false;
+        } else {
             sqlite3_bind_text(stmt, 1, entry_uid.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
+            int rc = sqlite3_step(stmt);
             sqlite3_finalize(stmt);
+            if (rc != SQLITE_DONE) {
+                std::fprintf(stderr, "removeFromQueue step (queue): %s\n",
+                             sqlite3_errmsg(db_));
+                ok = false;
+            }
+        }
+    }
+    if (ok) {
+        sqlite3_stmt* stmt = nullptr;
+        const char* sql =
+            "DELETE FROM play_queue_meta WHERE key = 'current' AND value = ?;";
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            std::fprintf(stderr, "removeFromQueue prepare (meta): %s\n",
+                         sqlite3_errmsg(db_));
+            ok = false;
+        } else {
+            sqlite3_bind_text(stmt, 1, entry_uid.c_str(), -1, SQLITE_TRANSIENT);
+            int rc = sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+            if (rc != SQLITE_DONE) {
+                std::fprintf(stderr, "removeFromQueue step (meta): %s\n",
+                             sqlite3_errmsg(db_));
+                ok = false;
+            }
         }
     }
 
-    // 2. 如果 current 指向被删的条目，一并清除
-    {
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db_,
-                "DELETE FROM play_queue_meta WHERE key = 'current' AND value = ?;",
-                -1, &stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(stmt, 1, entry_uid.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-        }
+    if (ok) {
+        sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    } else {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
     }
-
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
 }
 
 void LibraryStore::clearQueue() {
@@ -186,11 +202,32 @@ void LibraryStore::clearQueue() {
     if (!db_) return;
 
     sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
-    sqlite3_exec(db_, "DELETE FROM play_queue;", nullptr, nullptr, nullptr);
-    sqlite3_exec(db_,
-        "DELETE FROM play_queue_meta WHERE key = 'current';",
-        nullptr, nullptr, nullptr);
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    bool ok = true;
+
+    if (ok) {
+        char* err = nullptr;
+        if (sqlite3_exec(db_, "DELETE FROM play_queue;", nullptr, nullptr, &err) != SQLITE_OK) {
+            std::fprintf(stderr, "clearQueue exec (queue): %s\n", err ? err : "(null)");
+            sqlite3_free(err);
+            ok = false;
+        }
+    }
+    if (ok) {
+        char* err = nullptr;
+        if (sqlite3_exec(db_,
+                "DELETE FROM play_queue_meta WHERE key = 'current';",
+                nullptr, nullptr, &err) != SQLITE_OK) {
+            std::fprintf(stderr, "clearQueue exec (meta): %s\n", err ? err : "(null)");
+            sqlite3_free(err);
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    } else {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
 }
 
 void LibraryStore::setQueueCurrent(const std::string& entry_uid, int64_t position_ms) {

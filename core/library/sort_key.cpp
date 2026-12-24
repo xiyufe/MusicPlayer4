@@ -1,4 +1,5 @@
 #include "sort_key.h"
+#include "pinyin_table.h"
 
 #include <cstdint>
 #include <utility>
@@ -47,6 +48,57 @@ bool isCjk(uint32_t cp) {
     return false;
 }
 
+// 从 pos 开始解码一个 UTF-8 字符。避免 substr 拷贝。
+std::pair<uint32_t, int> decodeCharAt(const std::string& s, size_t pos) {
+    if (pos >= s.size()) return {0, 0};
+    const auto b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 < 0x80) return {b0, 1};
+    if ((b0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[pos + 1]);
+        return {((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu), 2};
+    }
+    if ((b0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[pos + 1]);
+        const auto b2 = static_cast<unsigned char>(s[pos + 2]);
+        return {((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu), 3};
+    }
+    if ((b0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[pos + 1]);
+        const auto b2 = static_cast<unsigned char>(s[pos + 2]);
+        const auto b3 = static_cast<unsigned char>(s[pos + 3]);
+        return {((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12)
+              | ((b2 & 0x3Fu) << 6)  | (b3 & 0x3Fu), 4};
+    }
+    return {b0, 1};
+}
+
+// 把字符串里的 CJK 汉字转拼音（小写无声调），每字后加 '#'。
+// 非汉字保留原样；表里查不到的汉字保留原字。
+std::string toPinyinString(const std::string& utf8) {
+    std::string out;
+    out.reserve(utf8.size() * 4);
+
+    size_t i = 0;
+    while (i < utf8.size()) {
+        auto [cp, len] = decodeCharAt(utf8, i);
+        if (len == 0) break;
+
+        if (isCjk(cp)) {
+            const char* py = lookupHanziPinyin(cp);
+            if (py) {
+                out += py;
+                out += '#';
+            } else {
+                out.append(utf8, i, static_cast<size_t>(len));   // 未知字保留
+            }
+        } else {
+            out.append(utf8, i, static_cast<size_t>(len));
+        }
+        i += static_cast<size_t>(len);
+    }
+    return out;
+}
+
 // 只转 ASCII 大写字母为小写；UTF-8 多字节字节不受影响。
 std::string toLowerAscii(std::string s) {
     for (auto& c : s) {
@@ -70,7 +122,7 @@ std::string makeSortKey(const std::string& utf8Text) {
         return "1" + toLowerAscii(utf8Text);
     }
     if (isCjk(cp)) {
-        return "2" + utf8Text;
+        return "2" + toPinyinString(utf8Text);
     }
     return "3" + utf8Text;
 }

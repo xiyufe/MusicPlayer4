@@ -12,9 +12,12 @@ build/
 # ---- Local sample ----
 *.mp3
 *.wav
+*.ogg
+*.flac
+*.m4a
+*.opus
+*.db
 code.cpp
-library.db
-
 
 third_party/rust-toolchain/
 third_party/src/

@@ -38,6 +38,16 @@ CREATE INDEX idx_genres_sort ON genres(sort_name);
 | `×` | 是 | 极少 | 安全 |
 | ` feat. ` / ` ft. ` / ` featuring ` | 是（带前后空格） | 极少 | 安全 |
 
+流派字段的拆分规则：
+
+| 分隔符 | 例子 | 说明 |
+|---|---|---|
+| `/` | `Rock / Pop` | 最常见，手动标注和部分标签工具首选 |
+| `;` | `Rock;Pop` | Picard / foobar2000 / WMP 的多值约定 |
+| `,` | `Rock, Pop` | 手动标注常见；流派名本身几乎不含逗号，拆安全 |
+| `、` | `摇滚、流行` | 中文顿号，和 artist 拆分同规则 |
+| `\|` | `Rock \| Pop` | 少见但存在，拆无风险 |
+
 
 ### 1.2 专辑
 
@@ -68,8 +78,8 @@ CREATE TABLE tracks (
     id          INTEGER PRIMARY KEY,
     -- 曲目身份指纹 = 创建这条曲目时那个文件的指纹
     fingerprint TEXT    NOT NULL UNIQUE,
-    -- 统计聚合键 = 艺术家+标题 的签名，没有标签时可为 NULL
-    work_key    TEXT,
+    -- 统计聚合键 = 艺术家+标题 的签名
+    work_key    TEXT    NOT NULL,
 
     album_id    INTEGER REFERENCES albums(id) ON DELETE SET NULL,
 
@@ -164,13 +174,12 @@ fp_verified_at = max(本次扫描开始时刻, 该文件当时的 mtime)
 
 
 登记——一个文件如何变成一条曲目：
-歌曲及其标签的唯一源是扫描出来的曲库，将歌曲添加到播放列表或播放队列时，都是从曲库添加：「回曲库取到曲目 → 在目标里新建条目并登记 `track_id`」，找不到就失败。但有个例外：列表 → 列表直接用复制。从曲库往播放列表/队列加歌时，要保证曲目在 `tracks` 里有行，这个动作叫登记（`register_file`）。
+歌曲及其标签的唯一源是扫描出来的曲库，将歌曲添加到播放列表或播放队列时，都是从曲库添加：「回曲库取到曲目 → 在目标里新建条目并登记 `track_id`」，找不到就失败。但有个例外：列表 → 列表直接用复制。从曲库往播放列表/队列加歌时，要保证曲目在 `tracks` 里有行，这个动作叫登记（`register`）。
 
 ```text
-register_file(绝对路径):
-1. 按 file_path 查 track_files
+register():
+按 ref_fingerprint 查 track_id
      命中 → 直接返回 track_id，不读标签、不碰文件
-2. 没命中 → 走扫描器同一条单文件入库流程 → 返回 track_id
 ```
 
 只在加入播放列表/队列时登记。
@@ -243,7 +252,7 @@ CREATE TABLE playlist_items (
 
     -- 同步兜底：条目要跨设备，而对端的 track_id 与本机无关，靠这组值在对端
     ref_fingerprint TEXT,            -- 内容指纹，跨设备重新登记的依据
-    ref_file_name       TEXT,            -- 表 track_files 中的 file_name ，指纹没命中时的模糊匹配线索，兼显示兜底
+    ref_file_name       TEXT,            -- 表 track_files 中的 file_name ，指纹没命中时给用户的线索，显示的兜底
 
     added_at    INTEGER NOT NULL,
 
@@ -264,13 +273,18 @@ CREATE INDEX idx_items_track ON playlist_items(track_id)
 --这首歌在一个播放列表里只能出现一次
 CREATE UNIQUE INDEX idx_items_unique_track ON playlist_items(playlist_id, track_id)
     WHERE track_id IS NOT NULL AND deleted_at IS NULL;
+
+-- playlist_items 的 partial index：快速查"缺 track_id 但 ref_fingerprint 有效"的待 resolve 条目
+CREATE INDEX idx_items_pending ON playlist_items(playlist_id)
+    WHERE deleted_at IS NULL AND track_id IS NULL
+      AND ref_fingerprint IS NOT NULL AND ref_fingerprint != '';
 ```
 
 缺失标记：曲库没有文件时兜底显示的行灰显；每次打开某个播放列表时，检查是否有缺失的曲目，有就拿 ref_fingerprint 找对应的 tracks.fingerprint ,匹配上就填上 track_id。
 
 playlist_items 重新登记的时机是「条目从对端同步进来之后、首次显示之前」：命中就写入本机 `track_id`，不命中就留 NULL。
 
-移除曲目时 `track_id` 置 NULL**（`ON DELETE SET NULL`），条目退回 `ref_*` 显示并标缺失。
+移除曲目时 `track_id` 置 NULL（`ON DELETE SET NULL`），条目退回 `ref_*` 显示并标缺失。
 
 最差的情况，65536 的间隔最多只能插入16次，`order_key` 可能插不进去的处理：  
 每次插入后检查间隙，检测到间隙 < 2 时，重排该 playlist 的所有 order_key（65536, 131072, 196608...），更新所有行的 `updated_at`。
@@ -325,8 +339,6 @@ CREATE TABLE play_queue_meta (
 播放队列的重排策略和播放列表一致。
 
 `track_id` 为 NULL 表示"曲库没有这一首"，此时条目没有标签可读，界面显示文件名。
-
-登记时机：`PlayQueueStore::load()` 读到 `track_id` 为空的旧条目时，按 `play_queue_sources.path` 调一次 `LibraryStore::register_file()` 重新登记，填回 `track_id` 并从 `tracks` 读标签。登记失败的那条保持 NULL。保存时写的是已经登记好的 `track_id`。
 
 播放队列和播放列表一样不存标签。标签一律读 `tracks`，侧表只有路径。
 
@@ -420,10 +432,8 @@ ORDER BY d;
 ```sql
 CREATE TABLE play_stats (
     -- 一台设备一个作品只写一行。两台设备永远不会写同一行，所以同步时永远是新插入
-    stats_key  TEXT    NOT NULL,      -- 已识别：work_key；Unknown：曲目的 fingerprint
+    stats_key  TEXT    NOT NULL,      -- 已识别：work_key
     device_id  TEXT    NOT NULL,
-
-    identified INTEGER NOT NULL DEFAULT 1,  -- 1 = 有作品身份；0 = Unknown
 
     play_count      INTEGER NOT NULL DEFAULT 0,  -- 按 counted=1 累加的次数
     total_played_ms INTEGER NOT NULL DEFAULT 0,  -- 累计收听时长，含跳过
@@ -435,7 +445,6 @@ CREATE TABLE play_stats (
     updated_at INTEGER NOT NULL,
     updated_by TEXT    NOT NULL,
 
-    CHECK (identified IN (0, 1)),
     PRIMARY KEY (stats_key, device_id)
 );
 ```
@@ -454,18 +463,17 @@ CREATE TABLE play_stats (
 | --- | --- |
 | 总收听时长 | `SELECT SUM(total_played_ms) FROM v_stats` |
 | 总曲数 | `SELECT COUNT(*) FROM v_stats` |
-| 次数排行 | `SELECT stats_key, play_count AS n FROM v_stats WHERE identified = 1 ORDER BY n DESC LIMIT ?` |
+| 次数排行 | `SELECT stats_key, play_count AS n FROM v_stats ORDER BY n DESC LIMIT ?` |
 
 「次数排行」做成一项列表，0 次的不进列表。
 
 ```sql
 CREATE VIEW v_stats AS
 SELECT s.stats_key,
-       s.identified,
        SUM(s.play_count)      AS play_count,
        SUM(s.total_played_ms) AS total_played_ms
 FROM play_stats s
-GROUP BY s.stats_key, s.identified
+GROUP BY s.stats_key
 HAVING SUM(total_played_ms) > 0
 ```
 
@@ -1166,14 +1174,13 @@ CREATE TABLE devices (
 CREATE VIEW v_stats AS
 SELECT 
     s.stats_key,
-    s.identified,
     SUM(s.play_count)          AS play_count,
     SUM(s.total_played_ms)     AS total_played_ms,
     MAX(s.last_played_at)      AS last_played_at
 FROM play_stats s
 LEFT JOIN stats_hidden h ON h.stats_key = s.stats_key
 WHERE h.stats_key IS NULL  -- 排除已隐藏的条目
-GROUP BY s.stats_key, s.identified
+GROUP BY s.stats_key
 HAVING SUM(total_played_ms) > 0
 ```
 

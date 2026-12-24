@@ -46,12 +46,13 @@ add_executable(MusicPlayer3
     core/library/fingerprint.cpp
     core/library/scanner.cpp
     core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
     core/library/query.cpp
     core/library/playlist.cpp
     core/library/playqueue.cpp
     apps/windows/main.cpp
     core/library/stats.cpp
-
+    core/library/container.cpp
 
 
 
@@ -121,6 +122,7 @@ add_executable(sort_key_test
     core/tests/test_main.cpp
     core/tests/sort_key_test.cpp
     core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
 )
 target_include_directories(sort_key_test PRIVATE
     ${CMAKE_SOURCE_DIR}/core
@@ -134,6 +136,7 @@ add_executable(fingerprint_test
     core/tests/test_main.cpp
     core/tests/fingerprint_test.cpp
     core/library/fingerprint.cpp
+    core/library/container.cpp
 )
 target_include_directories(fingerprint_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -155,7 +158,9 @@ add_executable(scanner_test
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
     core/library/query.cpp
+    core/library/container.cpp
 )
 target_include_directories(scanner_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -180,6 +185,8 @@ add_executable(query_test
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
+    core/library/container.cpp
 )
 target_include_directories(query_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -205,6 +212,8 @@ add_executable(playlist_test
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
+    core/library/container.cpp
 )
 target_include_directories(playlist_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -231,6 +240,8 @@ add_executable(playqueue_test
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
+    core/library/container.cpp
 )
 target_include_directories(playqueue_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -258,6 +269,8 @@ add_executable(stats_test
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
+    core/library/container.cpp
 )
 target_include_directories(stats_test PRIVATE
     ${FFMPEG_INCLUDE}

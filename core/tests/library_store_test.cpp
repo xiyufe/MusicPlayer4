@@ -31,7 +31,7 @@ TEST_CASE("open :memory: creates latest schema") {
                           "track_files", "track_artists", "track_genres",
                           "library_folders", "schema_version",
                           "playlists", "playlist_items",
-                          "play_queue", "play_queue_sources", "play_queue_meta",
+                          "play_queue", "play_queue_meta",
                           "track_ratings", "play_history", "play_stats"}) {
         INFO("table should exist: " << t);
         CHECK(s.hasTable(t));

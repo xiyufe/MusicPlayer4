@@ -1,5 +1,5 @@
 #include <doctest.h>
-
+#include <sqlite3.h>
 #include "library/library_store.h"
 #include "library/scanner.h"
 
@@ -237,4 +237,242 @@ TEST_CASE("playlist: same track allowed in different playlists") {
 
     CHECK(s.listPlaylistItems(p1).size() == 1);
     CHECK(s.listPlaylistItems(p2).size() == 1);
+}
+
+TEST_CASE("playlist: addTrackToPlaylist writes ref_fingerprint and ref_file_name") {
+    LibraryStore s;
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+
+    // 造一个 track + 一个 track_files 行（模拟已入库文件）
+    TrackInsertParams p{};
+    p.fingerprint = "fp-ref-1";
+    p.title = "Ref Song";
+    p.title_sort = "1ref";
+    p.artist_sort = "";
+    p.album_sort = "";
+    p.title_search = "ref song";
+    p.artist_search = "";
+    p.album_search = "";
+    p.duration_ms = 1000;
+    p.added_at = 100;
+    int64_t t1 = s.insertTrack(p);
+    REQUIRE(t1 > 0);
+
+    int64_t file_id = s.insertTrackFile(
+        t1, "D:/music/Ref Song.mp3", "D:/music", "Ref Song.mp3",
+        4096, 1234567, 4096, 1234567, 2000000, 2000000);
+    REQUIRE(file_id > 0);
+
+    int64_t pid = s.createPlaylist("测试", "");
+    int64_t item_id = s.addTrackToPlaylist(pid, t1);
+    REQUIRE(item_id > 0);
+
+    auto items = s.listPlaylistItems(pid);
+    REQUIRE(items.size() == 1);
+    CHECK(items[0].ref_fingerprint == "fp-ref-1");
+    CHECK(items[0].ref_file_name == "Ref Song.mp3");
+    CHECK(items[0].track_id == t1);
+}
+
+TEST_CASE("playlist: setPlaylistItemTrackId back-fills track_id") {
+    LibraryStore s;
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+
+    // 造两个 track
+    TrackInsertParams p{};
+    p.fingerprint = "fp-bf-1";
+    p.title = "A";
+    p.title_sort = "1a";
+    p.artist_sort = "";
+    p.album_sort = "";
+    p.title_search = "a";
+    p.artist_search = "";
+    p.album_search = "";
+    p.duration_ms = 1000;
+    p.added_at = 100;
+    int64_t t1 = s.insertTrack(p);
+
+    p.fingerprint = "fp-bf-2";
+    p.title = "B";
+    p.title_sort = "1b";
+    p.title_search = "b";
+    int64_t t2 = s.insertTrack(p);
+
+    // 模拟"跨设备同步过来的 playlist_item"：track_id 指向 A，但 ref_fingerprint 是 B 的
+    int64_t pid = s.createPlaylist("sync", "");
+    int64_t item_id = s.addTrackToPlaylist(pid, t1);
+    REQUIRE(item_id > 0);
+
+    // 手工把 track_id 置 NULL（模拟同步后 track 未识别）
+    // 直接通过 setPlaylistItemTrackId 改成 -1 或 0 不行——它只是 UPDATE，允许任意值
+    // 用一个变通：直接通过 SQL 把 track_id 置 NULL 没法经过 LibraryStore；
+    // 这里直接测试 setPlaylistItemTrackId 能把 track_id 从 t1 改成 t2 的场景。
+    s.setPlaylistItemTrackId(item_id, t2);
+
+    auto items = s.listPlaylistItems(pid);
+    REQUIRE(items.size() == 1);
+    CHECK(items[0].track_id == t2);
+    CHECK(items[0].title == "B");   // 展开自新 track
+}
+
+TEST_CASE("reconcile: track_id NULL is filled from ref_fingerprint") {
+    // 文件数据库才能从第二个连接改数据
+    auto dbPathFs = fs::temp_directory_path() / "playlist_test_reconcile.db";
+    std::error_code ec;
+    fs::remove(dbPathFs, ec);
+    auto u8db = dbPathFs.u8string();
+    std::string dbPath(u8db.begin(), u8db.end());
+
+    LibraryStore s;
+    REQUIRE(s.open(dbPath.c_str()) == StoreError::Ok);
+
+    // 造 track
+    TrackInsertParams p{};
+    p.fingerprint = "fp-reconcile-1";
+    p.title = "Reconcile Song";
+    p.title_sort = "1reconcile";
+    p.artist_sort = "";
+    p.album_sort = "";
+    p.title_search = "reconcile";
+    p.artist_search = "";
+    p.album_search = "";
+    p.duration_ms = 1000;
+    p.added_at = 100;
+    int64_t t1 = s.insertTrack(p);
+    REQUIRE(t1 > 0);
+
+    // 加歌（会写 ref_fingerprint = "fp-reconcile-1"）
+    int64_t pid = s.createPlaylist("sync", "");
+    int64_t item_id = s.addTrackToPlaylist(pid, t1);
+    REQUIRE(item_id > 0);
+
+    // 模拟"同步进来的条目"：用第二个连接把 track_id 置 NULL
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(dbPath.c_str(), &db) == SQLITE_OK);
+        std::string sql = "UPDATE playlist_items SET track_id = NULL WHERE id = "
+                        + std::to_string(item_id) + ";";
+        sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+    }
+
+    // 现在 track_id IS NULL，ref_fingerprint 有值
+    auto before = s.listPlaylistItems(pid);
+    REQUIRE(before.size() == 1);
+    CHECK(before[0].track_id == -1);   // COALESCE(NULL, -1)
+
+    // resolve
+    auto stats = s.reconcilePlaylistItems(pid);
+    CHECK(stats.scanned == 1);
+    CHECK(stats.resolved == 1);
+    CHECK(stats.unresolved == 0);
+
+    // track_id 被填回来了
+    auto after = s.listPlaylistItems(pid);
+    REQUIRE(after.size() == 1);
+    CHECK(after[0].track_id == t1);
+    CHECK(after[0].title == "Reconcile Song");
+
+    // 第二次调 — 已经 resolved，没有 pending
+    auto stats2 = s.reconcilePlaylistItems(pid);
+    CHECK(stats2.scanned == 0);
+
+    fs::remove(dbPathFs, ec);
+}
+
+TEST_CASE("reconcile: unknown ref_fingerprint stays NULL") {
+    auto dbPathFs = fs::temp_directory_path() / "playlist_test_reconcile_unknown.db";
+    std::error_code ec;
+    fs::remove(dbPathFs, ec);
+    auto u8db = dbPathFs.u8string();
+    std::string dbPath(u8db.begin(), u8db.end());
+
+    LibraryStore s;
+    REQUIRE(s.open(dbPath.c_str()) == StoreError::Ok);
+
+    int64_t pid = s.createPlaylist("orphan", "");
+
+    // 手工插一条只有 ref_fingerprint、没有 track_id 的 item
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(dbPath.c_str(), &db) == SQLITE_OK);
+        const char* sql =
+            "INSERT INTO playlist_items("
+            "  uid, playlist_id, order_key, track_id, ref_fingerprint, ref_file_name,"
+            "  added_at, updated_at, updated_by"
+            ") VALUES ("
+            "  'orphan-uid-1', ?, 65536, NULL, 'nonexistent-fp-xyz', 'lost.mp3',"
+            "  100, 100, 'remote'"
+            ");";
+        sqlite3_stmt* stmt = nullptr;
+        sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+        sqlite3_bind_int64(stmt, 1, pid);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+    }
+
+    auto stats = s.reconcilePlaylistItems(pid);
+    CHECK(stats.scanned == 1);
+    CHECK(stats.resolved == 0);
+    CHECK(stats.unresolved == 1);
+
+    // track_id 还是 NULL
+    auto items = s.listPlaylistItems(pid);
+    REQUIRE(items.size() == 1);
+    CHECK(items[0].track_id == -1);
+    CHECK(items[0].ref_fingerprint == "nonexistent-fp-xyz");
+    CHECK(items[0].ref_file_name == "lost.mp3");
+
+    fs::remove(dbPathFs, ec);
+}
+
+TEST_CASE("reconcileAllPlaylistItems handles multiple playlists") {
+    auto dbPathFs = fs::temp_directory_path() / "playlist_test_reconcile_all.db";
+    std::error_code ec;
+    fs::remove(dbPathFs, ec);
+    auto u8db = dbPathFs.u8string();
+    std::string dbPath(u8db.begin(), u8db.end());
+
+    LibraryStore s;
+    REQUIRE(s.open(dbPath.c_str()) == StoreError::Ok);
+
+    // 两个 track
+    TrackInsertParams p{};
+    p.fingerprint = "fp-all-1";
+    p.title = "A"; p.title_sort = "1a"; p.artist_sort = ""; p.album_sort = "";
+    p.title_search = "a"; p.artist_search = ""; p.album_search = "";
+    p.duration_ms = 1000; p.added_at = 100;
+    int64_t t1 = s.insertTrack(p);
+
+    p.fingerprint = "fp-all-2";
+    p.title = "B"; p.title_sort = "1b"; p.title_search = "b";
+    int64_t t2 = s.insertTrack(p);
+
+    // 两个 playlist 各加一首
+    int64_t pid1 = s.createPlaylist("P1", "");
+    int64_t pid2 = s.createPlaylist("P2", "");
+    int64_t item1 = s.addTrackToPlaylist(pid1, t1);
+    int64_t item2 = s.addTrackToPlaylist(pid2, t2);
+
+    // 模拟同步：两个 item 的 track_id 全置 NULL
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(dbPath.c_str(), &db) == SQLITE_OK);
+        sqlite3_exec(db, "UPDATE playlist_items SET track_id = NULL;",
+                     nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+    }
+
+    // 一次性 resolve 所有 playlist
+    auto stats = s.reconcileAllPlaylistItems();
+    CHECK(stats.scanned == 2);
+    CHECK(stats.resolved == 2);
+    CHECK(stats.unresolved == 0);
+
+    // 两个 playlist 都恢复了
+    CHECK(s.listPlaylistItems(pid1)[0].track_id == t1);
+    CHECK(s.listPlaylistItems(pid2)[0].track_id == t2);
+
+    fs::remove(dbPathFs, ec);
 }

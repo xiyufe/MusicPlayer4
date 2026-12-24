@@ -7,11 +7,14 @@
 #include <taglib/mp4/mp4file.h>
 #include <taglib/mp4/mp4properties.h>
 
+#include <fstream>
+#include <vector>
 #include <cctype>
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <cstring>
 
 namespace core::library {
 
@@ -49,12 +52,15 @@ std::string toLowerAscii(std::string s) {
     return s;
 }
 
+std::filesystem::path makePath(const std::string& utf8) {
+    return std::filesystem::path(std::u8string(
+        reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
 std::string codecFromExtension(const std::string& utf8Path) {
     // std::filesystem::path 在 C++20 下的构造函数可以从 char* 按本地代码页解析，
     // 但我们要 UTF-8 语义，直接用 u8string 往返更稳。
-    std::filesystem::path p(
-        std::u8string(reinterpret_cast<const char8_t*>(utf8Path.data()),
-                      utf8Path.size()));
+    std::filesystem::path p = makePath(utf8Path);
     std::string ext = p.extension().string();   // 含点，如 ".mp3"
     ext = toLowerAscii(ext);
     if (ext == ".mp3")  return "mp3";
@@ -66,28 +72,73 @@ std::string codecFromExtension(const std::string& utf8Path) {
     return ext.substr(1);   // 去掉点
 }
 
+// 读 OGG page 0 的第一 packet，用 magic 区分 Vorbis / Opus / Speex / FLAC-in-Ogg / Theora。
+// 无法识别返回 ""（调用方 fallback 到 "ogg"）。
+std::string detectOggCodec(const std::string& utf8Path) {
+    std::ifstream f(makePath(utf8Path), std::ios::binary);
+    if (!f) return "";
+
+    uint8_t hdr[27];
+    f.read(reinterpret_cast<char*>(hdr), 27);
+    if (f.gcount() != 27) return "";
+    if (hdr[0] != 'O' || hdr[1] != 'g' || hdr[2] != 'g' || hdr[3] != 'S') return "";
+
+    const uint8_t nSegs = hdr[26];
+    if (nSegs == 0) return "";
+
+    std::vector<uint8_t> segTable(nSegs);
+    f.read(reinterpret_cast<char*>(segTable.data()), nSegs);
+    if (f.gcount() != nSegs) return "";
+
+    int firstPacketLen = 0;
+    for (int i = 0; i < nSegs; ++i) {
+        firstPacketLen += segTable[i];
+        if (segTable[i] < 255) break;
+    }
+    if (firstPacketLen < 8) return "";
+
+    uint8_t magic[8];
+    f.read(reinterpret_cast<char*>(magic), 8);
+    if (f.gcount() != 8) return "";
+
+    if (magic[0] == 0x01 && std::memcmp(magic + 1, "vorbis", 6) == 0) return "vorbis";
+    if (std::memcmp(magic, "OpusHead", 8) == 0)  return "opus";
+    if (std::memcmp(magic, "Speex   ", 8) == 0)  return "speex";
+    if (magic[0] == 0x7F && std::memcmp(magic + 1, "FLAC", 4) == 0) return "flac";
+    if (magic[0] == 0x80 && std::memcmp(magic + 1, "theora", 6) == 0) return "theora";
+    return "";
+}
+
 // 优先用 TagLib 的内容探测拿具体编码；拿不到则 fallback 到扩展名。
 // 当前只对 MP4 容器做细化（AAC vs ALAC），其他格式扩展名足够。
 std::string detectCodec(TagLib::FileRef& file, const std::string& utf8Path) {
+    // MP4 容器 —— AAC / ALAC
     if (auto* mp4File = dynamic_cast<TagLib::MP4::File*>(file.file())) {
         if (auto* mp4Props = mp4File->audioProperties()) {
             switch (mp4Props->codec()) {
-                case TagLib::MP4::Properties::ALAC:
-                    return "alac";
-                case TagLib::MP4::Properties::AAC:
-                    return "aac";
-                default:
-                    break;   // Unknown —— 落到扩展名兜底
+                case TagLib::MP4::Properties::ALAC: return "alac";
+                case TagLib::MP4::Properties::AAC:  return "aac";
+                default: break;
             }
         }
     }
+
+    // OGG 容器 —— Vorbis / Opus / Speex / FLAC-in-Ogg / Theora
+    auto dotPos = utf8Path.find_last_of('.');
+    std::string rawExt;
+    if (dotPos != std::string::npos) {
+        rawExt = toLowerAscii(utf8Path.substr(dotPos + 1));
+    }
+    if (rawExt == "ogg" || rawExt == "oga" || rawExt == "opus" || rawExt == "spx") {
+        std::string oggCodec = detectOggCodec(utf8Path);
+        if (!oggCodec.empty()) return oggCodec;
+    }
+
     return codecFromExtension(utf8Path);
 }
 
 std::string filenameStem(const std::string& utf8Path) {
-    std::filesystem::path p(
-        std::u8string(reinterpret_cast<const char8_t*>(utf8Path.data()),
-                      utf8Path.size()));
+    std::filesystem::path p = makePath(utf8Path);
     auto u8 = p.stem().u8string();   // 去扩展名，保留 UTF-8
     return std::string(u8.begin(), u8.end());
 }
@@ -162,8 +213,7 @@ bool readMetadata(const std::string& utf8Path, TrackMetadata& out) {
     // Windows 构建在 MinGW 下通常接受 UTF-8；如果后续发现中文路径读标签失败，
     // 再换成 FileRef(wchar_t*) 或先转 ACP 传进来。
 
-    std::filesystem::path fsPath(std::u8string(
-        reinterpret_cast<const char8_t*>(utf8Path.data()), utf8Path.size()));
+    std::filesystem::path fsPath = makePath(utf8Path);
     TagLib::FileRef file(fsPath.c_str(), true, TagLib::AudioProperties::Average);
     if (file.isNull() || !file.file() || !file.tag()) {
         std::fprintf(stderr, "readMetadata: cannot open %s\n", utf8Path.c_str());

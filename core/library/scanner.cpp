@@ -20,8 +20,18 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// 支持的扩展名（小写，不带点）。第一版只做 mp3 / flac。
-const char* const kSupportedExts[] = { "mp3", "flac" };
+// 支持的音频格式扩展名（小写，不带点）。
+// 原则：FFmpeg 能解码 + TagLib 能读元数据（或至少能读 duration）。
+const char* const kSupportedExts[] = {
+    "mp3", "mp2",
+    "flac",
+    "m4a", "mp4", "aac",
+    "ogg", "oga", "opus", "spx",
+    "wav",
+    "aiff", "aif",
+    "wma", "asf",
+    "ape", "wv", "mpc"
+};
 
 bool isSupportedExt(const std::string& ext_lower) {
     for (const char* e : kSupportedExts) {
@@ -197,11 +207,12 @@ ScanStats ingestFiles(LibraryStore& store, const std::vector<ScannedFile>& files
         }
 
         // c. 算指纹
-        std::string fp = computeFingerprint(f.path);
-        if (fp.empty()) {
+        auto fpResult = computeFingerprint(f.path);
+        if (fpResult.hash.empty()) {
             ++stats.failed;
             continue;
         }
+        const std::string& fp = fpResult.hash;
 
         // d. 后置 stat：确认算指纹期间没被改
         {
@@ -287,6 +298,7 @@ ScanStats ingestFiles(LibraryStore& store, const std::vector<ScannedFile>& files
 
         TrackInsertParams p;
         p.fingerprint = fp;
+        p.fingerprint_version = fpResult.version;
         p.work_key = makeWorkKey(primary_artist, md.title);
         p.album_id = album_id;
         p.primary_artist_id = artist_id;

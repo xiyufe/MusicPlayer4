@@ -18,7 +18,6 @@ struct PlayHistoryRow {
 
 struct PlayStatsRow {
     std::string stats_key;
-    int         identified = 1;
     int64_t     play_count = 0;
     int64_t     total_played_ms = 0;
 };

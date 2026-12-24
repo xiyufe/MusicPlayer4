@@ -357,8 +357,8 @@ TEST_CASE("scanDirectory: same path reused for another known track") {
 
 TEST_CASE("scanDirectory: same path reused for brand-new track") {
     std::string tagged = dataFile("tagged.mp3");
-    std::string multiGenre = dataFile("multi_genre.mp3");
-    if (tagged.empty() || multiGenre.empty()) { MESSAGE("skip"); return; }
+    std::string freq880 = dataFile("freq880.mp3");
+    if (tagged.empty() || freq880.empty()) { MESSAGE("skip"); return; }
 
     LibraryStore s;
     REQUIRE(s.open(":memory:") == StoreError::Ok);
@@ -373,8 +373,8 @@ TEST_CASE("scanDirectory: same path reused for brand-new track") {
     CHECK(s1.inserted == 1);
     CHECK(s1.failed == 0);
 
-    // 用 multi_genre.mp3 的内容替换 song.mp3 —— 指纹不同、库里没有
-    copyFile(multiGenre, pathA);
+    // 用 freq880.mp3 的内容替换 —— 不同音频 → 不同指纹、库里没有
+    copyFile(freq880, pathA);
 
     // 第二次扫描
     auto s2 = scanDirectory(s, rootUtf8);
@@ -396,12 +396,10 @@ TEST_CASE("scanDirectory: same path reused for brand-new track") {
     CHECK(without_file == 1);
     REQUIRE(new_track_id > 0);
 
-    // 新 track 的 file_path 就是 song.mp3（reassign 挂上来的）
     auto detail = s.getTrackById(new_track_id);
     REQUIRE(detail.has_value());
     CHECK(detail->file_path.find("song.mp3") != std::string::npos);
-    // 新 track 的元数据来自 multi_genre.mp3 的内容
-    CHECK(detail->title == "Multi Genre");
+    CHECK(detail->title == "Freq 880");
     CHECK(detail->codec == "mp3");
     CHECK(detail->duration_ms > 0);
 

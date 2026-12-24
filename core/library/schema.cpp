@@ -164,6 +164,10 @@ CREATE INDEX idx_items_track    ON playlist_items(track_id)
     WHERE deleted_at IS NULL AND track_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_items_unique_track ON playlist_items(playlist_id, track_id)
     WHERE track_id IS NOT NULL AND deleted_at IS NULL;
+
+CREATE INDEX idx_items_pending  ON playlist_items(playlist_id)
+    WHERE deleted_at IS NULL AND track_id IS NULL
+      AND ref_fingerprint IS NOT NULL AND ref_fingerprint != '';
 )SQL";
     return exec(db, sql);
 }
@@ -179,11 +183,6 @@ CREATE TABLE play_queue (
     added_at  INTEGER NOT NULL
 );
 CREATE INDEX idx_play_queue_order ON play_queue(order_key ASC);
-
-CREATE TABLE play_queue_sources (
-    entry_uid TEXT PRIMARY KEY REFERENCES play_queue(uid) ON DELETE CASCADE,
-    path      TEXT NOT NULL
-);
 
 CREATE TABLE play_queue_meta (
     key         TEXT PRIMARY KEY,
@@ -225,7 +224,6 @@ CREATE INDEX idx_history_sync ON play_history(updated_at);
 CREATE TABLE play_stats (
     stats_key       TEXT    NOT NULL,
     device_id       TEXT    NOT NULL,
-    identified      INTEGER NOT NULL DEFAULT 1,
     play_count      INTEGER NOT NULL DEFAULT 0,
     total_played_ms INTEGER NOT NULL DEFAULT 0,
     last_played_at  INTEGER,
@@ -233,17 +231,15 @@ CREATE TABLE play_stats (
     artist_snapshot TEXT,
     updated_at      INTEGER NOT NULL,
     updated_by      TEXT    NOT NULL,
-    CHECK (identified IN (0, 1)),
     PRIMARY KEY (stats_key, device_id)
 );
 
 CREATE VIEW v_stats AS
 SELECT s.stats_key,
-       s.identified,
        SUM(s.play_count)      AS play_count,
        SUM(s.total_played_ms) AS total_played_ms
 FROM play_stats s
-GROUP BY s.stats_key, s.identified
+GROUP BY s.stats_key
 HAVING SUM(s.total_played_ms) > 0;
 )SQL";
     return exec(db, sql);

@@ -66,6 +66,7 @@ struct LibraryFolderRow {
 
 struct TrackInsertParams {
     std::string fingerprint;
+    int fingerprint_version = 1;
     std::string work_key;
     int64_t album_id = -1;
     int64_t primary_artist_id = -1;
@@ -221,6 +222,18 @@ public:
 
     // 软删除一个条目（item.uid 不变，之后不出现在列表里）
     void removePlaylistItem(int64_t item_id);
+
+    // 把 playlist_items.track_id 填上（用于跨设备同步后靠 ref_fingerprint 解析出本机的 track）。
+    // 若 playlist_items.ref_fingerprint 字段被手动保存过、这里只是回填。
+    void setPlaylistItemTrackId(int64_t item_id, int64_t track_id);
+
+    // ---------- 同步层的 resolve ----------
+    // 遍历 playlist_items 里 track_id IS NULL 且 ref_fingerprint 非空的条目，
+    // 用 ref_fingerprint 查 tracks.fingerprint 找到本机对应的 track，填回 track_id。
+    // 没命中的条目保持 track_id = NULL（UI 显示 ref_file_name 标缺失）。
+    // 不动 updated_at / updated_by —— track_id 是本机映射，对端不需要，也不触发同步。
+    ReconcileStats reconcilePlaylistItems(int64_t playlist_id);
+    ReconcileStats reconcileAllPlaylistItems();
 
     // ---------- Play queue (schema v3) ----------
     // 往队尾追加。origin 必须是 "user"|"play_next"|"context"|"shuffle"，非法返回 -1。

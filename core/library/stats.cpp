@@ -107,7 +107,6 @@ void LibraryStore::recordPlay(int64_t track_id, int64_t played_ms) {
     if (!db_) return;
     if (played_ms <= 0) return;
 
-    // 读 tracks 拿 work_key / title / duration / artist
     std::string work_key, title, artist;
     int64_t duration_ms = 0;
     {
@@ -143,22 +142,25 @@ void LibraryStore::recordPlay(int64_t track_id, int64_t played_ms) {
         return;
     }
 
-    // counted = 50% 阈值
     const int counted = (duration_ms > 0 && played_ms * 2 >= duration_ms) ? 1 : 0;
     const int64_t now = nowMs();
     const std::string uid = generateUuid();
 
     sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+    bool ok = true;
 
     // 1. INSERT play_history
-    {
+    if (ok) {
         sqlite3_stmt* stmt = nullptr;
         const char* sql =
             "INSERT INTO play_history(uid, work_key, played_at, played_ms, "
             "  title_snapshot, artist_snapshot, device_id, counted, "
             "  updated_at, updated_by) "
             "VALUES (?, ?, ?, ?, ?, ?, 'local', ?, ?, 'local');";
-        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            std::fprintf(stderr, "recordPlay prepare (history): %s\n", sqlite3_errmsg(db_));
+            ok = false;
+        } else {
             sqlite3_bind_text(stmt, 1, uid.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(stmt, 2, work_key.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(stmt, 3, now);
@@ -167,19 +169,23 @@ void LibraryStore::recordPlay(int64_t track_id, int64_t played_ms) {
             sqlite3_bind_text(stmt, 6, artist.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int(stmt, 7, counted);
             sqlite3_bind_int64(stmt, 8, now);
-            sqlite3_step(stmt);
+            int rc = sqlite3_step(stmt);
             sqlite3_finalize(stmt);
+            if (rc != SQLITE_DONE) {
+                std::fprintf(stderr, "recordPlay step (history): %s\n", sqlite3_errmsg(db_));
+                ok = false;
+            }
         }
     }
 
     // 2. UPSERT play_stats
-    {
+    if (ok) {
         sqlite3_stmt* stmt = nullptr;
         const char* sql =
-            "INSERT INTO play_stats(stats_key, device_id, identified, "
+            "INSERT INTO play_stats(stats_key, device_id, "
             "  play_count, total_played_ms, last_played_at, "
             "  title_snapshot, artist_snapshot, updated_at, updated_by) "
-            "VALUES (?, 'local', 1, ?, ?, ?, ?, ?, ?, 'local') "
+            "VALUES (?, 'local', ?, ?, ?, ?, ?, ?, 'local') "
             "ON CONFLICT(stats_key, device_id) DO UPDATE SET "
             "  play_count = play_count + excluded.play_count, "
             "  total_played_ms = total_played_ms + excluded.total_played_ms, "
@@ -188,7 +194,10 @@ void LibraryStore::recordPlay(int64_t track_id, int64_t played_ms) {
             "  artist_snapshot = excluded.artist_snapshot, "
             "  updated_at = excluded.updated_at, "
             "  updated_by = excluded.updated_by;";
-        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            std::fprintf(stderr, "recordPlay prepare (stats): %s\n", sqlite3_errmsg(db_));
+            ok = false;
+        } else {
             sqlite3_bind_text(stmt, 1, work_key.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int(stmt, 2, counted);
             sqlite3_bind_int64(stmt, 3, played_ms);
@@ -196,12 +205,20 @@ void LibraryStore::recordPlay(int64_t track_id, int64_t played_ms) {
             sqlite3_bind_text(stmt, 5, title.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(stmt, 6, artist.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(stmt, 7, now);
-            sqlite3_step(stmt);
+            int rc = sqlite3_step(stmt);
             sqlite3_finalize(stmt);
+            if (rc != SQLITE_DONE) {
+                std::fprintf(stderr, "recordPlay step (stats): %s\n", sqlite3_errmsg(db_));
+                ok = false;
+            }
         }
     }
 
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    if (ok) {
+        sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    } else {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
 }
 
 std::vector<PlayHistoryRow> LibraryStore::listPlayHistory(int limit, int offset) {
@@ -253,9 +270,9 @@ std::vector<PlayStatsRow> LibraryStore::getTopPlayed(int limit) {
     if (limit <= 0) return out;
 
     const char* sql =
-        "SELECT stats_key, identified, play_count, total_played_ms "
+        "SELECT stats_key, play_count, total_played_ms "
         "FROM v_stats "
-        "WHERE identified = 1 AND play_count > 0 "
+        "WHERE play_count > 0 "
         "ORDER BY play_count DESC, stats_key "
         "LIMIT ?;";
 
@@ -269,9 +286,8 @@ std::vector<PlayStatsRow> LibraryStore::getTopPlayed(int limit) {
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         PlayStatsRow r;
         colText(&r.stats_key, stmt, 0);
-        r.identified = sqlite3_column_int(stmt, 1);
-        r.play_count = sqlite3_column_int64(stmt, 2);
-        r.total_played_ms = sqlite3_column_int64(stmt, 3);
+        r.play_count = sqlite3_column_int64(stmt, 1);
+        r.total_played_ms = sqlite3_column_int64(stmt, 2);
         out.push_back(std::move(r));
     }
     sqlite3_finalize(stmt);

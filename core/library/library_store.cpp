@@ -371,14 +371,14 @@ int64_t LibraryStore::insertTrack(const TrackInsertParams& p) {
         "  title_sort, artist_sort, album_sort,"
         "  title_search, artist_search, album_search,"
         "  codec, sample_rate, channels, bitrate,"
-        "  has_local_file, added_at"
+        "  has_local_file, added_at, fingerprint_version"
         ") VALUES ("
         "  ?, ?, ?, ?,"
         "  ?, ?, ?, ?, ?, ?,"
         "  ?, ?, ?,"
         "  ?, ?, ?,"
         "  ?, ?, ?, ?,"
-        "  0, ?"
+        "  0, ?, ?"
         ");");
     if (!ins.valid()) return -1;
 
@@ -404,6 +404,7 @@ int64_t LibraryStore::insertTrack(const TrackInsertParams& p) {
     if (p.channels > 0)    ins.bind(idx++, p.channels);    else ins.bindNull(idx++);
     if (p.bitrate > 0)     ins.bind(idx++, p.bitrate);     else ins.bindNull(idx++);
     ins.bind(idx++, p.added_at);
+    ins.bind(idx++, p.fingerprint_version);
 
     if (!ins.exec()) return -1;
     return sqlite3_last_insert_rowid(db_);

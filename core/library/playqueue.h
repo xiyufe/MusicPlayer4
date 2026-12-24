@@ -19,8 +19,6 @@ struct PlayQueueItem {
     std::string album_title;
     int64_t     duration_ms = 0;
     int         has_local_file = 0;
-    // 若 track_id == -1 但存在 sources 行，则 source_path 非空
-    std::string source_path;
 };
 
 struct PlayQueueCurrent {

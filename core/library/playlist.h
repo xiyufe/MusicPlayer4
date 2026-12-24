@@ -33,4 +33,10 @@ struct PlaylistItemRow {
     int         has_local_file = 0;
 };
 
+struct ReconcileStats {
+    int scanned = 0;      // 检查了多少条待解析条目（track_id IS NULL 且 ref_fingerprint 非空）
+    int resolved = 0;     // 成功填回 track_id
+    int unresolved = 0;   // 没查到对应 track（track_id 保持 NULL）
+};
+
 } // namespace core::library

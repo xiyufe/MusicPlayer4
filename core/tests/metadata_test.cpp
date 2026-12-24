@@ -136,3 +136,21 @@ TEST_CASE("readMetadata: M4A distinguishes AAC from ALAC") {
     CHECK(m2.title == "ALAC Test");
     CHECK(m2.duration_ms > 0);
 }
+
+TEST_CASE("readMetadata: OGG container codec detection") {
+    // Vorbis — 用已有的 ogg_short.ogg
+    std::string vorbisPath = dataPath("ogg_short.ogg");
+    if (!vorbisPath.empty()) {
+        TrackMetadata m;
+        REQUIRE(readMetadata(vorbisPath, m));
+        CHECK(m.codec == "vorbis");
+    }
+
+    // Opus
+    std::string opusPath = dataPath("opus_test.opus");
+    if (!opusPath.empty()) {
+        TrackMetadata m;
+        REQUIRE(readMetadata(opusPath, m));
+        CHECK(m.codec == "opus");
+    }
+}

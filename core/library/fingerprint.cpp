@@ -1,4 +1,5 @@
 #include "fingerprint.h"
+#include "container.h"
 
 extern "C" {
 #include <libavutil/sha.h>
@@ -17,7 +18,7 @@ namespace core::library {
 
 namespace {
 
-constexpr size_t kChunkSize = 256 * 1024;   // 256 KiB
+constexpr int64_t kChunkSize = 256 * 1024;
 
 std::string toHex(const uint8_t* data, size_t len) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -37,7 +38,8 @@ std::filesystem::path makePath(const std::string& utf8) {
 
 } // namespace
 
-std::string computeFingerprint(const std::string& utf8Path) {
+FingerprintResult computeFingerprint(const std::string& utf8Path) {
+    FingerprintResult out;
     auto path = makePath(utf8Path);
 
     std::error_code ec;
@@ -45,59 +47,82 @@ std::string computeFingerprint(const std::string& utf8Path) {
     if (ec) {
         std::fprintf(stderr, "computeFingerprint: stat failed: %s (%s)\n",
                      ec.message().c_str(), utf8Path.c_str());
-        return "";
+        return out;
     }
 
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        std::fprintf(stderr, "computeFingerprint: cannot open %s\n", utf8Path.c_str());
-        return "";
+    AudioPayload payload = locateAudioPayload(utf8Path, static_cast<int64_t>(fileSize));
+    if (!payload.parsed) {
+        payload.offset = 0;
+        payload.length = static_cast<int64_t>(fileSize);
+        out.version = 1;
+    } else {
+        out.version = 2;
     }
 
     AVSHA* sha = av_sha_alloc();
     if (!sha) {
         std::fprintf(stderr, "computeFingerprint: av_sha_alloc failed\n");
-        return "";
+        out.version = 1;
+        return out;
     }
     if (av_sha_init(sha, 256) < 0) {
         std::fprintf(stderr, "computeFingerprint: av_sha_init failed\n");
         av_free(sha);
-        return "";
+        out.version = 1;
+        return out;
     }
 
-    // 1. 8 字节 little-endian 的 file_size
+    // 1. 8 字节 LE 的 payload.length
     uint8_t sizeBytes[8];
-    const uint64_t sz = static_cast<uint64_t>(fileSize);
+    const uint64_t sz = static_cast<uint64_t>(payload.length);
     for (int i = 0; i < 8; ++i) {
         sizeBytes[i] = static_cast<uint8_t>((sz >> (8 * i)) & 0xFFu);
     }
     av_sha_update(sha, sizeBytes, 8);
 
-    // 2. first 256 KiB
-    std::vector<uint8_t> buf(kChunkSize);
-    {
-        const size_t toRead = static_cast<size_t>(
-            std::min<uint64_t>(kChunkSize, fileSize));
-        f.seekg(0, std::ios::beg);
-        f.read(reinterpret_cast<char*>(buf.data()),
-               static_cast<std::streamsize>(toRead));
-        if (f.gcount() > 0) {
-            av_sha_update(sha, buf.data(), static_cast<size_t>(f.gcount()));
-        }
-    }
+    // 2. head 256 KiB + tail 256 KiB
+    if (!payload.buffer.empty()) {
+        // Buffer 路径（OGG 等）
+        const size_t total = payload.buffer.size();
+        const size_t headLen = std::min<size_t>(
+            static_cast<size_t>(kChunkSize), total);
+        av_sha_update(sha, payload.buffer.data(), headLen);
 
-    // 3. last 256 KiB
-    {
-        const size_t toRead = static_cast<size_t>(
-            std::min<uint64_t>(kChunkSize, fileSize));
-        const std::streamoff offset =
-            static_cast<std::streamoff>(fileSize) -
-            static_cast<std::streamoff>(toRead);
-        f.seekg(offset, std::ios::beg);
-        f.read(reinterpret_cast<char*>(buf.data()),
-               static_cast<std::streamsize>(toRead));
-        if (f.gcount() > 0) {
-            av_sha_update(sha, buf.data(), static_cast<size_t>(f.gcount()));
+        const size_t tailLen = std::min<size_t>(
+            static_cast<size_t>(kChunkSize), total);
+        if (tailLen > 0) {
+            av_sha_update(sha, payload.buffer.data() + (total - tailLen), tailLen);
+        }
+    } else {
+        // File 路径（MP3 / FLAC / MP4 / 退化）
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            std::fprintf(stderr, "computeFingerprint: cannot open %s\n", utf8Path.c_str());
+            av_free(sha);
+            out.version = 1;
+            return out;
+        }
+
+        std::vector<uint8_t> buf(static_cast<size_t>(kChunkSize));
+
+        const int64_t toRead = std::min<int64_t>(kChunkSize, payload.length);
+        if (toRead > 0) {
+            f.seekg(payload.offset);
+            f.read(reinterpret_cast<char*>(buf.data()),
+                   static_cast<std::streamsize>(toRead));
+            if (f.gcount() > 0) {
+                av_sha_update(sha, buf.data(), static_cast<size_t>(f.gcount()));
+            }
+        }
+
+        if (toRead > 0) {
+            const int64_t tailOffset = payload.offset + payload.length - toRead;
+            f.seekg(tailOffset);
+            f.read(reinterpret_cast<char*>(buf.data()),
+                   static_cast<std::streamsize>(toRead));
+            if (f.gcount() > 0) {
+                av_sha_update(sha, buf.data(), static_cast<size_t>(f.gcount()));
+            }
         }
     }
 
@@ -105,7 +130,8 @@ std::string computeFingerprint(const std::string& utf8Path) {
     av_sha_final(sha, digest);
     av_free(sha);
 
-    return toHex(digest, 32);
+    out.hash = toHex(digest, 32);
+    return out;
 }
 
 } // namespace core::library

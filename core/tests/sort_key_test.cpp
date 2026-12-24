@@ -29,13 +29,36 @@ TEST_CASE("makeSortKey: ASCII letters prefixed with '1' and lowercased") {
     CHECK(makeSortKey("AbC") == "1abc");
 }
 
-TEST_CASE("makeSortKey: CJK prefixed with '2' and preserved as-is") {
-    CHECK(makeSortKey("周杰伦") == "2周杰伦");
-    CHECK(makeSortKey("星之诗") == "2星之诗");
-    CHECK(makeSortKey("安") == "2安");
+TEST_CASE("makeSortKey: CJK sorted by pinyin") {
+    // 单字
+    CHECK(makeSortKey("安") == "2an#");
+    CHECK(makeSortKey("周") == "2zhou#");
+    CHECK(makeSortKey("林") == "2lin#");
 
-    // 排序稳定性：中文段落保留原样，不改大小写（中文没有大小写）
-    CHECK(makeSortKey("周杰伦") != makeSortKey("林俊杰"));
+    // 前缀关系：xi < xie（西 < 谢）
+    CHECK(makeSortKey("西") == "2xi#");
+    CHECK(makeSortKey("谢") == "2xie#");
+    CHECK(makeSortKey("西") < makeSortKey("谢"));
+
+    // 用户场景：西下 应排在 谢下 前面
+    CHECK(makeSortKey("西下") == "2xi#xia#");
+    CHECK(makeSortKey("谢下") == "2xie#xia#");
+    CHECK(makeSortKey("西下") < makeSortKey("谢下"));
+
+    // 多字
+    CHECK(makeSortKey("周杰伦") == "2zhou#jie#lun#");
+    CHECK(makeSortKey("林俊杰") == "2lin#jun#jie#");
+    CHECK(makeSortKey("林俊杰") < makeSortKey("周杰伦"));
+
+    // 短词排在以它开头的长词前
+    CHECK(makeSortKey("周") < makeSortKey("周杰"));
+    CHECK(makeSortKey("周杰") < makeSortKey("周杰伦"));
+}
+
+TEST_CASE("makeSortKey: CJK mixed with non-CJK") {
+    CHECK(makeSortKey("周杰伦 - 星之诗") == "2zhou#jie#lun# - xing#zhi#shi#");
+    // 汉字 + 非汉字混合——非汉字原样保留
+    CHECK(makeSortKey("周a") == "2zhou#a");
 }
 
 TEST_CASE("makeSortKey: punctuation / emoji / other prefixed with '3'") {
