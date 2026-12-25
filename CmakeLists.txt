@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.16)
 project(minimal_MusicPlayer3 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 
+enable_testing()
+
 # ---- FFmpeg ----
 set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-audio")
 set(FFMPEG_INCLUDE "${FFMPEG_ROOT}/win64/include")
@@ -38,8 +40,37 @@ target_include_directories(tag PUBLIC
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib/taglib/toolkit>
 )
 
-add_executable(MusicPlayer3 
+# 核心播放库独立成静态目标，便于 MusicPlayer3 与播放测试共用同一份 core.cpp
+add_library(player_core STATIC
     core/core.cpp
+    core/stream_avio.cpp
+    core/audio_math.h
+    core/eq_biquad.h
+    core/fade_math.h
+    core/stream_avio.h
+)
+
+target_include_directories(player_core PUBLIC
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/third_party/miniaudio   # miniaudio.h 所在目录
+    ${CMAKE_SOURCE_DIR}/core
+)
+
+target_link_libraries(player_core PUBLIC
+    "${FFMPEG_LIB}/libavformat.dll.a"
+    "${FFMPEG_LIB}/libavcodec.dll.a"
+    "${FFMPEG_LIB}/libswresample.dll.a"
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+
+if(MINGW)
+    target_link_libraries(player_core PUBLIC m pthread)
+endif()
+if(WIN32)
+    target_link_libraries(player_core PUBLIC shell32)
+endif()
+
+add_executable(MusicPlayer3
     core/library/library_store.cpp
     core/library/schema.cpp
     core/library/metadata.cpp
@@ -53,10 +84,6 @@ add_executable(MusicPlayer3
     apps/windows/main.cpp
     core/library/stats.cpp
     core/library/container.cpp
-
-
-
-
 )
 
 target_include_directories(MusicPlayer3 PRIVATE
@@ -69,10 +96,7 @@ target_include_directories(MusicPlayer3 PRIVATE
 )
 
 target_link_libraries(MusicPlayer3 PRIVATE
-    "${FFMPEG_LIB}/libavformat.dll.a"
-    "${FFMPEG_LIB}/libavcodec.dll.a"
-    "${FFMPEG_LIB}/libswresample.dll.a"
-    "${FFMPEG_LIB}/libavutil.dll.a"
+    player_core
     tag
     sqlite3
 )
@@ -290,6 +314,7 @@ add_test(NAME stats_test COMMAND stats_test)
 
 
 target_compile_options(MusicPlayer3 PRIVATE -Wall -Wextra -Wunused-variable)
+target_compile_options(player_core PRIVATE -Wall -Wextra -Wunused-variable)
 
 # MinGW 下可能需要显式链接一些系统库
 if(MINGW)
@@ -301,3 +326,28 @@ endif()
 if(WIN32)
     target_compile_definitions(MusicPlayer3 PRIVATE TAGLIB_STATIC)
 endif()
+
+
+# ---- 播放器核心测试 ----
+add_executable(player_core_test
+    core/tests/test_main.cpp
+    core/tests/player_test.cpp
+)
+target_include_directories(player_core_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(player_core_test PRIVATE
+    player_core
+)
+add_custom_command(TARGET player_core_test POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${FFMPEG_BIN}/avcodec-63.dll"
+        "${FFMPEG_BIN}/avformat-63.dll"
+        "${FFMPEG_BIN}/avutil-61.dll"
+        "${FFMPEG_BIN}/swresample-7.dll"
+        "${FFMPEG_BIN}/libwinpthread-1.dll"
+        "$<TARGET_FILE_DIR:player_core_test>"
+)
+add_test(NAME player_core_test COMMAND player_core_test)

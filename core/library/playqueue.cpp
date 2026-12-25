@@ -112,7 +112,10 @@ std::vector<PlayQueueItem> LibraryStore::getQueueItems() {
         "  q.origin, q.added_at, "
         "  COALESCE(t.title, ''), COALESCE(ar.name, ''), "
         "  COALESCE(al.title, ''), COALESCE(t.duration_ms, 0), "
-        "  COALESCE(t.has_local_file, 0) "
+        "  COALESCE(t.has_local_file, 0), "
+        "  COALESCE((SELECT tf.file_path FROM track_files tf "
+        "            WHERE tf.track_id = q.track_id AND tf.present = 1 "
+        "            ORDER BY tf.file_path LIMIT 1), '') "
         "FROM play_queue q "
         "LEFT JOIN tracks t ON t.id = q.track_id "
         "LEFT JOIN artists ar ON ar.id = t.primary_artist_id "
@@ -138,6 +141,7 @@ std::vector<PlayQueueItem> LibraryStore::getQueueItems() {
         colText(&r.album_title, stmt, 8);
         r.duration_ms = sqlite3_column_int64(stmt, 9);
         r.has_local_file = sqlite3_column_int(stmt, 10);
+        colText(&r.file_path, stmt, 11);
         out.push_back(std::move(r));
     }
     sqlite3_finalize(stmt);

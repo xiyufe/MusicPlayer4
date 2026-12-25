@@ -10,14 +10,9 @@ build/
 
 
 # ---- Local sample ----
-*.mp3
-*.wav
-*.ogg
-*.flac
-*.m4a
-*.opus
+AnRain安林 - 星之诗.mp3
+千千阙歌.wav
 *.db
-code.cpp
 
 third_party/rust-toolchain/
 third_party/src/

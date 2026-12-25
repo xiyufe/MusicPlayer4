@@ -168,3 +168,31 @@ TEST_CASE("queue: clearQueue wipes all entries and current") {
     CHECK(s.getQueueItems().empty());
     CHECK(s.getQueueCurrent().uid.empty());
 }
+
+TEST_CASE("queue: getQueueItems includes file_path") {
+    LibraryStore s;
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+
+    TrackInsertParams p{};
+    p.fingerprint = "fp-qfp";
+    p.title = "Test Song";
+    p.title_sort = "1test";
+    p.artist_sort = "";
+    p.album_sort = "";
+    p.title_search = "test song";
+    p.artist_search = "";
+    p.album_search = "";
+    p.duration_ms = 1000;
+    p.added_at = 100;
+    int64_t t1 = s.insertTrack(p);
+    REQUIRE(t1 > 0);
+
+    s.insertTrackFile(t1, "D:/music/test.mp3", "D:/music", "test.mp3",
+                      4096, 1234567, 4096, 1234567, 2000000, 2000000);
+
+    s.addToQueue(t1, "user");
+
+    auto items = s.getQueueItems();
+    REQUIRE(items.size() == 1);
+    CHECK(items[0].file_path == "D:/music/test.mp3");
+}

@@ -81,6 +81,8 @@ void printUsage() {
         "  MusicPlayer3 --top-played [limit]                播放次数排行\n"
         "  MusicPlayer3 --stats                             统计摘要\n"
         "  MusicPlayer3 --reconcile [playlist_id]            从 ref_fingerprint 解析缺失的 track_id\n"
+        "  MusicPlayer3 --play-track <track_id> 播放曲库里的曲目并记录历史\n"
+        "  MusicPlayer3 --play-queue [start_uid]             自动播放整个队列\n"
         "\n"
         "选项：\n"
         "  --db <path>                                      指定数据库文件（默认 musicplayer3.db）\n"
@@ -121,20 +123,24 @@ std::string normalizePath(const std::string& utf8) {
     return std::string(u8.begin(), u8.end());
 }
 
+// 回调用——设置 finished 标志
+void playFinishedCallback(const core::PlaybackFinishedInfo* /*info*/, void* userData) {
+    static_cast<std::atomic<bool>*>(userData)->store(true, std::memory_order_release);
+}
+
 int runPlay(const std::string& path) {
-    std::thread player([path]() {
-        core::playFile(path.c_str());
-    });
+    std::atomic<bool> finished{false};
+    auto rc = core::playFileAsync(path.c_str(), &playFinishedCallback, &finished);
+    if (rc != core::PlayResult::Ok) {
+        std::fprintf(stderr, "playFileAsync failed: %d\n", static_cast<int>(rc));
+        return 1;
+    }
 
     std::printf("Space = pause/resume, Left/Right = seek -/+ 5s, q = quit\n");
     std::fflush(stdout);
 
-    bool wasActive = false;
-    while (true) {
+    while (!finished.load(std::memory_order_acquire)) {
         auto dur = core::getDurationMs();
-        if (dur > 0) wasActive = true;
-        if (wasActive && dur == 0) break;
-
         auto pos = core::getPositionMs();
         if (dur > 0) {
             std::printf("\r%llu / %llu ms (%.1f%%)   ",
@@ -152,13 +158,12 @@ int runPlay(const std::string& path) {
                 else core::resume();
             } else if (c == 'q' || c == 'Q') {
                 core::stop();
-                break;
             } else if (c == 0 || c == 0xE0) {
                 int c2 = _getch();
-                if (c2 == 0x4B) {          // 左箭头
+                if (c2 == 0x4B) {
                     auto pos = core::getPositionMs();
                     core::seek(pos > 5000 ? pos - 5000 : 0);
-                } else if (c2 == 0x4D) {   // 右箭头
+                } else if (c2 == 0x4D) {
                     core::seek(core::getPositionMs() + 5000);
                 }
             }
@@ -167,7 +172,6 @@ int runPlay(const std::string& path) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
-    player.join();
     std::printf("\n");
     return 0;
 }
@@ -263,6 +267,106 @@ int runSearch(const std::string& dbPath, const std::string& kw) {
                     t.album_title.c_str(),
                     formatDuration(t.duration_ms).c_str());
     }
+    return 0;
+}
+
+int runPlayTrack(const std::string& dbPath, int64_t track_id) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+
+    auto track = store.getTrackById(track_id);
+    if (!track) {
+        std::fprintf(stderr, "track %lld 不存在\n", static_cast<long long>(track_id));
+        return 3;
+    }
+
+    std::printf("播放：%s — %s\n",
+                track->title.c_str(), track->artist_name.c_str());
+
+    auto info = core::playFile(track->file_path.c_str());
+
+    if (info.result == core::PlayResult::Ok || info.result == core::PlayResult::Stopped) {
+        store.recordPlay(track_id, info.played_ms);
+        std::printf("已记录播放：played_ms=%lld\n",
+                    static_cast<long long>(info.played_ms));
+    } else {
+        std::fprintf(stderr, "播放失败：result=%d\n", static_cast<int>(info.result));
+        return 4;
+    }
+    return 0;
+}
+
+int runPlayQueue(const std::string& dbPath, const std::string& start_uid) {
+    core::library::LibraryStore store;
+    if (!openStore(store, dbPath)) return 2;
+
+    auto items = store.getQueueItems();
+    if (items.empty()) {
+        std::fprintf(stderr, "play queue is empty\n");
+        return 3;
+    }
+
+    // 找起始索引：优先用显式传的 uid，其次用 queue current
+    size_t startIdx = 0;
+    if (!start_uid.empty()) {
+        bool found = false;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].uid == start_uid) {
+                startIdx = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::fprintf(stderr, "uid %s not found in queue\n", start_uid.c_str());
+            return 3;
+        }
+    } else {
+        auto cur = store.getQueueCurrent();
+        if (!cur.uid.empty()) {
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (items[i].uid == cur.uid) {
+                    startIdx = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (size_t i = startIdx; i < items.size(); ++i) {
+        const auto& item = items[i];
+
+        if (item.track_id < 0 || item.file_path.empty()) {
+            std::fprintf(stderr, "skipping missing track: uid=%s\n",
+                         item.uid.c_str());
+            continue;
+        }
+
+        store.setQueueCurrent(item.uid, 0);
+        std::printf("播放 [%zu/%zu]：%s — %s (%s)\n",
+                    i + 1, items.size(),
+                    item.title.c_str(),
+                    item.artist_name.c_str(),
+                    formatDuration(item.duration_ms).c_str());
+        std::fflush(stdout);
+
+        auto info = core::playFile(item.file_path.c_str());
+
+        store.recordPlay(item.track_id, info.played_ms);
+
+        if (info.result == core::PlayResult::DecodeFail) {
+            std::printf("  解码失败，跳过\n");
+            continue;
+        }
+        if (info.result != core::PlayResult::Ok) {
+            std::printf("停止：result=%d (played_ms=%lld)\n",
+                        static_cast<int>(info.result),
+                        static_cast<long long>(info.played_ms));
+            break;
+        }
+    }
+
+    store.clearQueueCurrent();
     return 0;
 }
 
@@ -701,6 +805,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         return runSearch(dbPath, rest[1]);
+    }
+    if (cmd == "--play-track") {
+        if (rest.size() < 2) { std::fprintf(stderr, "用法：--play-track <track_id>\n"); return 1; }
+        return runPlayTrack(dbPath, std::stoll(rest[1]));
+    }
+    if (cmd == "--play-queue") {
+        std::string startUid = (rest.size() >= 2) ? rest[1] : "";
+        return runPlayQueue(dbPath, startUid);
     }
     if (cmd == "--add-folder") {
         if (rest.size() < 2) {

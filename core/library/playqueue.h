@@ -19,6 +19,7 @@ struct PlayQueueItem {
     std::string album_title;
     int64_t     duration_ms = 0;
     int         has_local_file = 0;
+    std::string file_path;
 };
 
 struct PlayQueueCurrent {
