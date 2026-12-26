@@ -6,6 +6,8 @@
 #include <taglib/audioproperties.h>
 #include <taglib/mp4/mp4file.h>
 #include <taglib/mp4/mp4properties.h>
+#include <taglib/matroska/matroskafile.h>
+#include <taglib/matroska/matroskaproperties.h>
 
 #include <fstream>
 #include <vector>
@@ -64,10 +66,18 @@ std::string codecFromExtension(const std::string& utf8Path) {
     std::string ext = p.extension().string();   // 含点，如 ".mp3"
     ext = toLowerAscii(ext);
     if (ext == ".mp3")  return "mp3";
+    if (ext == ".mp2")  return "mp2";
     if (ext == ".flac") return "flac";
     if (ext == ".m4a" || ext == ".mp4" || ext == ".aac") return "aac";
-    if (ext == ".ogg" || ext == ".opus") return "opus";
-    if (ext == ".wav")  return "pcm";
+    if (ext == ".ogg" || ext == ".oga") return "vorbis";  // Ogg 魔数探测失败时的回退
+    if (ext == ".opus") return "opus";
+    if (ext == ".wav" || ext == ".aiff" || ext == ".aif") return "pcm";
+    if (ext == ".wma" || ext == ".asf") return "wma";
+    if (ext == ".ape")  return "ape";
+    if (ext == ".wv")   return "wavpack";
+    if (ext == ".tta")  return "tta";
+    if (ext == ".dsf")  return "dsd";
+    if (ext == ".mka" || ext == ".mkv" || ext == ".webm") return "matroska";
     if (ext.empty()) return "";
     return ext.substr(1);   // 去掉点
 }
@@ -110,7 +120,7 @@ std::string detectOggCodec(const std::string& utf8Path) {
 }
 
 // 优先用 TagLib 的内容探测拿具体编码；拿不到则 fallback 到扩展名。
-// 当前只对 MP4 容器做细化（AAC vs ALAC），其他格式扩展名足够。
+// 当前对 MP4（AAC/ALAC）和 Matroska（按 CodecID）容器做细化，Ogg 系另有魔数探测，其他格式扩展名足够。
 std::string detectCodec(TagLib::FileRef& file, const std::string& utf8Path) {
     // MP4 容器 —— AAC / ALAC
     if (auto* mp4File = dynamic_cast<TagLib::MP4::File*>(file.file())) {
@@ -120,6 +130,34 @@ std::string detectCodec(TagLib::FileRef& file, const std::string& utf8Path) {
                 case TagLib::MP4::Properties::AAC:  return "aac";
                 default: break;
             }
+        }
+    }
+
+    // Matroska 容器（.mka / .mkv / .webm）—— 按 CodecID 细化音频编码
+    if (auto* mkvFile = dynamic_cast<TagLib::Matroska::File*>(file.file())) {
+        if (auto* mkvProps = mkvFile->audioProperties()) {
+            std::string id = mkvProps->codecName().to8Bit(true);
+            for (auto& c : id) {
+                if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+            }
+            auto startsWith = [&id](const char* prefix) {
+                return id.rfind(prefix, 0) == 0;
+            };
+            if (startsWith("A_MPEG/L3")) return "mp3";
+            if (startsWith("A_MPEG/L2")) return "mp2";
+            if (startsWith("A_MPEG/L1")) return "mp1";
+            if (startsWith("A_AAC"))     return "aac";
+            if (startsWith("A_ALAC"))    return "alac";
+            if (startsWith("A_FLAC"))    return "flac";
+            if (startsWith("A_OPUS"))    return "opus";
+            if (startsWith("A_VORBIS"))  return "vorbis";
+            if (startsWith("A_AC3"))     return "ac3";
+            if (startsWith("A_EAC3"))    return "eac3";
+            if (startsWith("A_DTS"))     return "dca";
+            if (startsWith("A_WAVPACK")) return "wavpack";
+            if (startsWith("A_APE"))     return "ape";
+            if (startsWith("A_TTA"))     return "tta";
+            if (startsWith("A_PCM"))     return "pcm";
         }
     }
 

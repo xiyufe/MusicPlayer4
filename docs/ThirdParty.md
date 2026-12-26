@@ -1,4 +1,4 @@
-### 1.FFmpeg
+### 1. FFmpeg
 
 自编译的 ffmpeg 的版本为 `9.1` ，裁剪配置：
 ```
@@ -17,6 +17,31 @@
 
 Windows端的位于 `third_party/ffmpeg-9.1-audio`；Android端的位于。
 
-### miniaudio
+### 2. miniaudio
 
-miniaudio 版本为 `0.11.26` 。
+版本为 `0.11.26` 。
+
+### 3. taglib
+
+版本为 `2.3.2` 。
+
+---
+
+我们能播放什么音频：
+
+| 容器/扩展名 | FFmpeg 解封装 + 解码 |
+|---|---|
+| `.mp3` `.mp2` | ✅ mp3 demuxer + mp3/mp3float/mp1/mp2 |
+| `.aac`（ADTS） | ✅ aac demuxer + aac |
+| `.flac` | ✅ flac | 
+| `.ogg` `.oga` `.opus` `.spx` | ✅ ogg + vorbis/opus |
+| `.m4a` `.mp4`（AAC / ALAC） | ✅ mov + aac/alac |
+| `.wav` `.aiff` `.aif` | ✅ wav/aiff + pcm_* | `
+| `.ape` `.wv` | ✅ ape/wv + ape/wavpack | 
+| `.wma` `.asf`（wmav1/2/wmapro/wmalossless） | ✅ asf + wmav1/wmav2/wmapro/wmalossless | 
+| `.tta`（TrueAudio） | ✅ tta + tta | `WITH_TRUEAUDIO` |
+| `.dsf`（DSD） | ✅ dsf + dsd_* |
+| `.mka` `.webm`（Matroska 音频，内部为 opus/vorbis/flac/aac 等） | ✅ matroska,webm + 对应解码器 |
+| `.w64` `.caf` | ✅ 能播（pcm/aac/alac 等） |
+| `.shn`（Shorten）、`.mod`/`.s3m`/`.it`/`.xm` | ❌ 无 demuxer/decoder |
+

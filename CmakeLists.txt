@@ -29,7 +29,12 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)   # 静态库，省去分发 DLL
 set(BUILD_TESTING    OFF CACHE BOOL "" FORCE)    # 不编译 TagLib 自己的测试
 set(BUILD_EXAMPLES   OFF CACHE BOOL "" FORCE)
 set(BUILD_BINDINGS   OFF CACHE BOOL "" FORCE)
-set(BUILD_WITH_UTFCpp ON CACHE BOOL "" FORCE)    # 用已经 vendor 的 3rdparty/utfcpp
+
+# 按 FFmpeg 实际可播放格式裁剪 TagLib（见 docs/ThirdParty.md）：
+# FFmpeg 未启用 MOD 模块与 Shorten(.shn) 的 demuxer/decoder，这两类标签解析安全关闭；
+# VORBIS/MP4/RIFF/APE/ASF/TRUEAUDIO/DSF/MATROSKA 均对应已启用的 demuxer，保持开启。
+set(WITH_MOD      OFF CACHE BOOL "" FORCE)
+set(WITH_SHORTEN  OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(third_party/taglib EXCLUDE_FROM_ALL)
 target_compile_definitions(tag PRIVATE UNICODE _UNICODE)
@@ -110,6 +115,31 @@ add_custom_command(TARGET MusicPlayer3 POST_BUILD
         "${FFMPEG_BIN}/libwinpthread-1.dll"
         "$<TARGET_FILE_DIR:MusicPlayer3>"
 )
+
+# TagLib 启用 WITH_ZLIB 时引用 libz-1.dll（用于解压 ID3v2 压缩帧），随可执行文件一并复制
+# 注：ZLIB::ZLIB 是 TagLib 子目录里 find_package 创建的目录级 Imported Target，父作用域不可见，
+# 因此直接用全局 cache 变量 ZLIB_LIBRARY_RELEASE / ZLIB_LIBRARY 定位 libz.dll.a 再找同级 bin 下的 DLL。
+if(WIN32)
+    set(ZLIB_IMPORT_LIB "${ZLIB_LIBRARY_RELEASE}")
+    if(NOT ZLIB_IMPORT_LIB)
+        set(ZLIB_IMPORT_LIB "${ZLIB_LIBRARY}")
+    endif()
+    get_filename_component(ZLIB_LIB_DIR "${ZLIB_IMPORT_LIB}" DIRECTORY)
+    find_file(ZLIB_RUNTIME_DLL
+        NAMES libz-1.dll libz.dll zlib1.dll
+        PATHS "${ZLIB_LIB_DIR}/../bin"
+        NO_DEFAULT_PATH
+    )
+    if(ZLIB_RUNTIME_DLL)
+        add_custom_command(TARGET MusicPlayer3 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ZLIB_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:MusicPlayer3>"
+        )
+    else()
+        message(WARNING "未找到 zlib 运行时 DLL（libz-1.dll），MusicPlayer3 换环境运行可能无法启动")
+    endif()
+endif()
 
 
 # ---- library_store 测试 ----

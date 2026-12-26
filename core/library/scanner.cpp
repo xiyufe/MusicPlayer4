@@ -21,16 +21,20 @@ namespace {
 namespace fs = std::filesystem;
 
 // 支持的音频格式扩展名（小写，不带点）。
-// 原则：FFmpeg 能解码 + TagLib 能读元数据（或至少能读 duration）。
+// 原则：FFmpeg 已编译对应 demuxer/decoder（能播放）+ TagLib 能读元数据（readMetadata 不会失败）。
+// 注意：不含 mpc（FFmpeg 未编译 MPC）、spx（FFmpeg 未编译 Speex 解码器）；
+//       不含 w64/caf（FFmpeg 能播，但 TagLib 无后端，readMetadata 会失败）。
 const char* const kSupportedExts[] = {
     "mp3", "mp2",
     "flac",
     "m4a", "mp4", "aac",
-    "ogg", "oga", "opus", "spx",
+    "ogg", "oga", "opus",
     "wav",
     "aiff", "aif",
     "wma", "asf",
-    "ape", "wv", "mpc"
+    "ape", "wv",
+    "tta", "dsf",
+    "mka", "mkv", "webm"
 };
 
 bool isSupportedExt(const std::string& ext_lower) {
