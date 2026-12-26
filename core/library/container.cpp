@@ -278,6 +278,77 @@ AudioPayload locateOgg(std::ifstream& f, int64_t fileSize) {
     return result;
 }
 
+// ---------- WAV (RIFF/WAVE) / AIFF ----------
+
+AudioPayload locateWav(std::ifstream& f, int64_t fileSize) {
+    if (fileSize < 12) return {0, fileSize, false};
+    uint8_t hdr[12];
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(hdr), 12);
+    if (f.gcount() != 12 || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) {
+        return {0, fileSize, false};
+    }
+    // RIFF chunk: 8 字节头 + size 字节负载 +（奇数 size 时 1 字节对齐填充）
+    // 标签（LIST/INFO、id3 / ID3 等）都在 data chunk 外，只返回首个有效 data chunk 的音频载荷。
+    int64_t pos = 12;
+    while (pos + 8 <= fileSize) {
+        uint8_t ch[8];
+        f.seekg(pos);
+        f.read(reinterpret_cast<char*>(ch), 8);
+        if (f.gcount() != 8) return {0, fileSize, false};
+        const uint64_t sz = readLE32(ch + 4);
+        const uint64_t payloadStart = static_cast<uint64_t>(pos) + 8;
+        if (std::memcmp(ch, "data", 4) == 0) {
+            if (sz == 0 || payloadStart + sz > static_cast<uint64_t>(fileSize)) {
+                return {0, fileSize, false};
+            }
+            return {static_cast<int64_t>(payloadStart), static_cast<int64_t>(sz), true};
+        }
+        if (payloadStart + sz + (sz & 1u) > static_cast<uint64_t>(fileSize)) break;
+        pos += 8 + static_cast<int64_t>(sz) + static_cast<int64_t>(sz & 1u);
+    }
+    return {0, fileSize, false};
+}
+
+AudioPayload locateAiff(std::ifstream& f, int64_t fileSize) {
+    if (fileSize < 12) return {0, fileSize, false};
+    uint8_t hdr[12];
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(hdr), 12);
+    if (f.gcount() != 12 || std::memcmp(hdr, "FORM", 4) != 0 ||
+        (std::memcmp(hdr + 8, "AIFF", 4) != 0 && std::memcmp(hdr + 8, "AIFC", 4) != 0)) {
+        return {0, fileSize, false};
+    }
+    // AIFF chunk: 4 字节 id + 4 字节大端 size + 负载 +（奇数 size 时 1 字节填充）。
+    // SSND 负载前 8 字节是 offset(大端 4) + blockSize(大端 4)，其后才是 PCM 音频。
+    int64_t pos = 12;
+    while (pos + 8 <= fileSize) {
+        uint8_t ch[8];
+        f.seekg(pos);
+        f.read(reinterpret_cast<char*>(ch), 8);
+        if (f.gcount() != 8) return {0, fileSize, false};
+        const uint64_t sz = readBE32(ch + 4);
+        const uint64_t payloadStart = static_cast<uint64_t>(pos) + 8;
+        if (std::memcmp(ch, "SSND", 4) == 0) {
+            if (sz <= 8 || payloadStart + sz > static_cast<uint64_t>(fileSize)) {
+                return {0, fileSize, false};
+            }
+            uint8_t ssnd[8];
+            f.seekg(static_cast<std::streamoff>(payloadStart));
+            f.read(reinterpret_cast<char*>(ssnd), 8);
+            if (f.gcount() != 8) return {0, fileSize, false};
+            const uint64_t dataOffset = readBE32(ssnd);
+            if (8 + dataOffset >= sz) return {0, fileSize, false};
+            const uint64_t dataStart = payloadStart + 8 + dataOffset;
+            const uint64_t dataLen = sz - 8 - dataOffset;
+            return {static_cast<int64_t>(dataStart), static_cast<int64_t>(dataLen), true};
+        }
+        if (payloadStart + sz + (sz & 1u) > static_cast<uint64_t>(fileSize)) break;
+        pos += 8 + static_cast<int64_t>(sz) + static_cast<int64_t>(sz & 1u);
+    }
+    return {0, fileSize, false};
+}
+
 // ---------- 分发 ----------
 
 AudioPayload locateByExt(std::ifstream& f, int64_t fileSize, const std::string& ext) {
@@ -288,11 +359,86 @@ AudioPayload locateByExt(std::ifstream& f, int64_t fileSize, const std::string& 
     if (ext == "flac") return locateFlac(f, fileSize);
     if (ext == "m4a" || ext == "mp4") return locateMp4(f, fileSize);
     if (ext == "ogg" || ext == "oga" || ext == "opus" || ext == "spx") return locateOgg(f, fileSize);
-    // wav / aiff / wma / asf / mpc —— 暂不做剥标签，退化到整文件头尾
+    if (ext == "wav") return locateWav(f, fileSize);
+    if (ext == "aiff" || ext == "aif" || ext == "aifc") return locateAiff(f, fileSize);
+    // wma / asf / mpc —— 暂不做剥标签，退化到整文件头尾
     return {0, fileSize, false};
 }
 
 } // namespace
+
+bool forEachOggAudioChunk(const std::string& utf8Path,
+                          int64_t fileSize,
+                          const std::function<bool(const uint8_t* data, size_t len)>& consume,
+                          int64_t& outTotalBytes) {
+    outTotalBytes = 0;
+    if (fileSize <= 0 || !consume) return false;
+
+    const std::string ext = extensionOf(utf8Path);
+    if (ext != "ogg" && ext != "oga" && ext != "opus" && ext != "spx") return false;
+
+    auto path = makePath(utf8Path);
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+
+    OggPageInfo p0;
+    if (!readOggPage(f, 0, fileSize, p0)) return false;
+    if (p0.dataLength < 8) return false;
+
+    f.seekg(p0.dataStart);
+    uint8_t firstPacket[8];
+    f.read(reinterpret_cast<char*>(firstPacket), 8);
+    if (f.gcount() != 8) return false;
+
+    int headerPackets = 0;
+    if (firstPacket[0] == 0x01 && std::memcmp(firstPacket + 1, "vorbis", 6) == 0) {
+        headerPackets = 3;   // Vorbis
+    } else if (std::memcmp(firstPacket, "OpusHead", 8) == 0) {
+        headerPackets = 2;   // Opus
+    } else {
+        return false;
+    }
+
+    int packetIndex = 0;
+    int64_t total = 0;
+    int64_t offset = 0;
+    bool aborted = false;
+
+    while (offset < fileSize) {
+        OggPageInfo page;
+        if (!readOggPage(f, offset, fileSize, page)) break;
+
+        if (page.dataLength > 0) {
+            std::vector<uint8_t> pageData(static_cast<size_t>(page.dataLength));
+            f.seekg(page.dataStart);
+            f.read(reinterpret_cast<char*>(pageData.data()),
+                   static_cast<std::streamsize>(page.dataLength));
+            if (f.gcount() != static_cast<std::streamsize>(page.dataLength)) break;
+
+            int64_t cursor = 0;
+            for (int i = 0; i < page.nSegs; ++i) {
+                const int segLen = page.segTable[i];
+                if (packetIndex >= headerPackets && segLen > 0) {
+                    if (!consume(pageData.data() + cursor, static_cast<size_t>(segLen))) {
+                        aborted = true;
+                        break;
+                    }
+                    total += segLen;
+                }
+                cursor += segLen;
+                if (segLen < 255) packetIndex++;
+            }
+            if (aborted) break;
+        }
+
+        int64_t nextOffset = page.dataStart + page.dataLength;
+        if (nextOffset <= offset) break;
+        offset = nextOffset;
+    }
+
+    outTotalBytes = total;
+    return !aborted && total > 0;
+}
 
 AudioPayload locateAudioPayload(const std::string& utf8Path, int64_t fileSize) {
     if (fileSize <= 0) return {0, fileSize, false};

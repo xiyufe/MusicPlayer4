@@ -1,7 +1,9 @@
+#include <cctype>
 #include <doctest.h>
 
 #include "library/library_store.h"
 #include "library/scanner.h"
+#include "library/path_utils.h"
 
 #include <ctime>
 #include <filesystem>
@@ -46,6 +48,13 @@ void removeTempDir(const fs::path& p) {
 
 } // namespace
 
+// 通过公开唯一入口 LibraryScanner::scanLibrary 扫描单根（登记到 library_folders）
+ScanStats scanViaLibrary(LibraryStore& s, const std::string& dir) {
+    std::string n = normalizePath(dir);
+    s.upsertLibraryFolder(n, true);
+    return LibraryScanner::scanLibrary(s);
+}
+
 TEST_CASE("query: empty library returns empty lists") {
     LibraryStore s;
     REQUIRE(s.open(":memory:") == StoreError::Ok);
@@ -67,7 +76,7 @@ TEST_CASE("query: after scanning tagged.mp3, listAlbums has one album") {
 
     auto dir = makeTempDir("query_album");
     copyFile(tagged, dir / "song.mp3");
-    scanDirectory(s, toUtf8(dir));
+    scanViaLibrary(s, toUtf8(dir));
 
     auto albums = s.listAlbums();
     REQUIRE(albums.size() == 1);
@@ -99,7 +108,7 @@ TEST_CASE("query: two files -> two albums sorted by sort_name") {
     auto dir = makeTempDir("query_two");
     copyFile(tagged, dir / "song1.mp3");
     copyFile(untagged, dir / "song2.mp3");
-    scanDirectory(s, toUtf8(dir));
+    scanViaLibrary(s, toUtf8(dir));
 
     auto albums = s.listAlbums();
     REQUIRE(albums.size() == 2);
@@ -121,7 +130,7 @@ TEST_CASE("query: searchTracks matches title/artist/album") {
 
     auto dir = makeTempDir("query_search");
     copyFile(tagged, dir / "song.mp3");
-    scanDirectory(s, toUtf8(dir));
+    scanViaLibrary(s, toUtf8(dir));
 
     // 三个 search 字段都含 "test"
     auto hits = s.searchTracks("test");
@@ -155,7 +164,7 @@ TEST_CASE("query: listArtists and listTracksByArtist") {
 
     auto dir = makeTempDir("query_artist");
     copyFile(tagged, dir / "song.mp3");
-    scanDirectory(s, toUtf8(dir));
+    scanViaLibrary(s, toUtf8(dir));
 
     auto artists = s.listArtists();
     REQUIRE(artists.size() == 1);
@@ -179,7 +188,7 @@ TEST_CASE("query: getTrackById returns matching row or nullopt") {
 
     auto dir = makeTempDir("query_byid");
     copyFile(tagged, dir / "song.mp3");
-    scanDirectory(s, toUtf8(dir));
+    scanViaLibrary(s, toUtf8(dir));
 
     auto all = s.listAllTracks();
     REQUIRE(all.size() == 1);
@@ -203,7 +212,7 @@ TEST_CASE("query: listTracksByArtist works for collaborating artists") {
 
     auto dir = makeTempDir("query_multi");
     copyFile(multi, dir / "song.mp3");
-    scanDirectory(s, toUtf8(dir));
+    scanViaLibrary(s, toUtf8(dir));
 
     auto artists = s.listArtists();
     REQUIRE(artists.size() == 2);
@@ -218,7 +227,7 @@ TEST_CASE("query: listTracksByArtist works for collaborating artists") {
     removeTempDir(dir);
 }
 
-TEST_CASE("query: featured role counts into track_count and listTracksByArtist") {
+TEST_CASE("query: all artist roles count toward track_count and listTracksByArtist") {
     std::string tagged = dataFile("tagged.mp3");
     if (tagged.empty()) { MESSAGE("skip: tagged.mp3 not found"); return; }
 
@@ -227,7 +236,7 @@ TEST_CASE("query: featured role counts into track_count and listTracksByArtist")
 
     auto dir = makeTempDir("query_feat");
     copyFile(tagged, dir / "song.mp3");
-    scanDirectory(s, toUtf8(dir));
+    scanViaLibrary(s, toUtf8(dir));
 
     // 拿这首曲目的 id 和原主艺术家
     auto tracks = s.listAllTracks();
@@ -239,7 +248,7 @@ TEST_CASE("query: featured role counts into track_count and listTracksByArtist")
     REQUIRE(feat_id > 0);
     s.insertTrackArtist(track_id, feat_id, "featured", 0);
 
-    // listArtists 里 feat 的 track_count = 1
+    // listArtists 里 feat 的 track_count = 1（统计全部角色，与 listTracksByArtist 一致）
     auto artists = s.listArtists();
     bool found_feat = false;
     for (const auto& a : artists) {
@@ -257,4 +266,70 @@ TEST_CASE("query: featured role counts into track_count and listTracksByArtist")
     CHECK(feat_tracks[0].title == "Test Title");
 
     removeTempDir(dir);
+}
+
+TEST_CASE("query: err out-param separates empty results from SQL errors") {
+    LibraryStore s;
+    std::string err;
+    CHECK(s.listAlbums(&err).empty());
+    CHECK_FALSE(err.empty());
+
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+    err = "old";
+    CHECK(s.searchTracks("no_such_keyword_zzz", 10, &err).empty());
+    CHECK(err.empty());
+    CHECK(s.listTracksByAlbum(123456, &err).empty());
+    CHECK(err.empty());
+    CHECK_FALSE(s.getTrackById(123456, &err).has_value());
+    CHECK(err.empty());
+}
+
+
+TEST_CASE("query: searchTracks escapes LIKE wildcards and backslash") {
+    LibraryStore s;
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+
+    auto ins = [&](const char* title) {
+        TrackInsertParams p;
+        p.fingerprint = std::string("fp-esc-") + title;
+        p.title = title;
+        p.title_sort = title;
+        p.artist_sort = "a";
+        p.album_sort = "";
+        p.title_search = title;
+        p.artist_search = "a";
+        p.album_search = "";
+        p.duration_ms = 1000;
+        p.added_at = 1;
+        for (auto& c : p.title_search) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s.insertTrack(p);
+    };
+    REQUIRE(ins("100% 纯音乐") > 0);
+    REQUIRE(ins("1000 纯音乐") > 0);
+    REQUIRE(ins("a_b song") > 0);
+    REQUIRE(ins("aXb song") > 0);
+    REQUIRE(ins("back\\slash track") > 0);
+    REQUIRE(ins("ordinary track") > 0);
+
+    auto r1 = s.searchTracks("100%");
+    REQUIRE(r1.size() == 1);
+    CHECK(r1[0].title == "100% 纯音乐");
+
+    auto r2 = s.searchTracks("a_b");
+    REQUIRE(r2.size() == 1);
+    CHECK(r2[0].title == "a_b song");
+
+    auto r3 = s.searchTracks("back\\s");
+    REQUIRE(r3.size() == 1);
+    CHECK(r3[0].title == "back\\slash track");
+
+    // 单独的 "%" / "_" 只匹配字面含该字符的条目，不当作通配符
+    auto rp = s.searchTracks("%");
+    REQUIRE(rp.size() == 1);
+    CHECK(rp[0].title == "100% 纯音乐");
+    auto ru = s.searchTracks("_");
+    REQUIRE(ru.size() == 1);
+    CHECK(ru[0].title == "a_b song");
+    // 普通前缀仍正常模糊匹配
+    CHECK(s.searchTracks("纯音乐").size() == 2);
 }

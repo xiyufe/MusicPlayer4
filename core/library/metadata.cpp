@@ -233,6 +233,27 @@ std::vector<std::string> splitArtists(const std::string& s) {
     return splitByDelimiters(s, kDelims);
 }
 
+// 按段拆分艺术家并标记客串：feat./ft./featuring 之后的段落为 featured，其余为 main。
+std::vector<std::pair<std::string, bool>> splitArtistsWithRole(const std::string& s) {
+    static const std::vector<std::string> kFeatDelims = {
+        " featuring ", " Featuring ",
+        " feat. ", " Feat. ",
+        " ft. ", " Ft. "
+    };
+    static const std::vector<std::string> kMainDelims = {
+        "/", "&", ";", "、", "×"
+    };
+    std::vector<std::pair<std::string, bool>> out;
+    auto featSegs = splitByDelimiters(s, kFeatDelims);
+    for (size_t seg = 0; seg < featSegs.size(); ++seg) {
+        bool isFeat = (seg > 0);
+        for (auto& name : splitByDelimiters(featSegs[seg], kMainDelims)) {
+            if (!name.empty()) out.emplace_back(std::move(name), isFeat);
+        }
+    }
+    return out;
+}
+
 std::vector<std::string> splitGenres(const std::string& s) {
     static const std::vector<std::string> kDelims = {
         "/", ";", ",", "、", "|"
@@ -270,15 +291,22 @@ bool readMetadata(const std::string& utf8Path, TrackMetadata& out) {
         auto addFromStringList = [&](const TagLib::StringList& list) {
             for (const auto& v : list) {
                 std::string s = v.to8Bit(true);
-                auto parts = splitArtists(s);
-                for (auto& p : parts) {
-                    if (p.empty()) continue;
-                    // 简单去重：艺术家列表一般 1–5 个，线性查够用
-                    bool dup = false;
-                    for (const auto& existing : out.artists) {
-                        if (existing == p) { dup = true; break; }
+                auto parts = splitArtistsWithRole(s);
+                for (auto& [name, isFeat] : parts) {
+                    if (name.empty()) continue;
+                    bool found = false;
+                    for (size_t i = 0; i < out.artists.size(); ++i) {
+                        if (out.artists[i] == name) {
+                            // 同名既出现在主段又出现在客串段时以 main 为准
+                            out.artist_is_featured[i] = out.artist_is_featured[i] && isFeat;
+                            found = true;
+                            break;
+                        }
                     }
-                    if (!dup) out.artists.push_back(std::move(p));
+                    if (!found) {
+                        out.artists.push_back(name);
+                        out.artist_is_featured.push_back(isFeat);
+                    }
                 }
             }
         };
@@ -295,6 +323,21 @@ bool readMetadata(const std::string& utf8Path, TrackMetadata& out) {
     }
     out.album        = firstProp(props, "ALBUM");
     out.album_artist = firstProp(props, "ALBUMARTIST");
+
+    // COMPOSER (TCOM) / REMIXER (TPE4) 单独进对应 role，不混入 tracks.primary_artist_id
+    auto collectNames = [&](const char* key, std::vector<std::string>& dst) {
+        if (auto it = props.find(key); it != props.end()) {
+            for (const auto& v : it->second) {
+                for (auto& p : splitArtists(v.to8Bit(true))) {
+                    if (p.empty()) continue;
+                    if (std::find(dst.begin(), dst.end(), p) == dst.end()) dst.push_back(std::move(p));
+                }
+            }
+        }
+    };
+    collectNames("COMPOSER", out.composers);
+    collectNames("REMIXER", out.remixers);
+    collectNames("TXXX:REMIXER", out.remixers);
     // 读 GENRE：PropertyMap 可能有多项，每项内部还可能有分隔符
     {
         auto it = props.find("GENRE");
@@ -327,8 +370,13 @@ bool readMetadata(const std::string& utf8Path, TrackMetadata& out) {
     out.codec = detectCodec(file, utf8Path);
 
     // ---------- 兜底 ----------
+    out.title_tag_missing = out.title.empty();
+    out.artist_tag_missing = out.artists.empty();
     if (out.title.empty()) out.title = filenameStem(utf8Path);
-    if (out.artists.empty()) out.artists.push_back("未知艺术家");
+    if (out.artists.empty()) {
+        out.artists.push_back("未知艺术家");
+        out.artist_is_featured.push_back(false);
+    }
     if (out.album.empty())  out.album  = "未知专辑";
     // album_artist / genre 允许为空，由 scanner 决定怎么填
     return true;

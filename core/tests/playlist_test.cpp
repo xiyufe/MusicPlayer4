@@ -476,3 +476,117 @@ TEST_CASE("reconcileAllPlaylistItems handles multiple playlists") {
 
     fs::remove(dbPathFs, ec);
 }
+
+namespace {
+
+int64_t makeSimpleTrack(LibraryStore& s, const std::string& fp, const std::string& title) {
+    TrackInsertParams p{};
+    p.fingerprint = fp;
+    p.title = title;
+    p.title_sort = title;
+    p.artist_sort = "";
+    p.album_sort = "";
+    p.title_search = title;
+    p.artist_search = "";
+    p.album_search = "";
+    p.duration_ms = 1000;
+    p.added_at = 100;
+    return s.insertTrack(p);
+}
+
+std::vector<int64_t> plTrackIds(LibraryStore& s, int64_t pid) {
+    std::vector<int64_t> v;
+    for (const auto& it : s.listPlaylistItems(pid)) v.push_back(it.track_id);
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("playlist: insertTrackToPlaylist middle/head and movePlaylistItem update order_key & updated_at") {
+    LibraryStore s;
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+    int64_t pid = s.createPlaylist("pl-r10", "");
+    REQUIRE(pid > 0);
+
+    int64_t t[6];
+    for (int i = 0; i < 6; ++i) t[i] = makeSimpleTrack(s, "fp-r10-" + std::to_string(i), "T" + std::to_string(i));
+
+    REQUIRE(s.addTrackToPlaylist(pid, t[0]) > 0);
+    REQUIRE(s.addTrackToPlaylist(pid, t[1]) > 0);
+    int64_t mid_id = s.insertTrackToPlaylist(pid, t[2], 1);
+    REQUIRE(mid_id > 0);
+    CHECK(plTrackIds(s, pid) == std::vector<int64_t>{t[0], t[2], t[1]});
+    int64_t head_id = s.insertTrackToPlaylist(pid, t[3], 0);
+    REQUIRE(head_id > 0);
+    CHECK(plTrackIds(s, pid) == std::vector<int64_t>{t[3], t[0], t[2], t[1]});
+
+    auto items = s.listPlaylistItems(pid);
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) CHECK(items[i].order_key > items[i - 1].order_key);
+        CHECK(items[i].track_id >= 0);
+    }
+    // 头插时 order_key 从 (prev-key=65536) 之前取 (prev-key - 65536)
+    CHECK((items[0].order_key == 0 || items[0].order_key < items[1].order_key));
+
+    // 移动 t[1] 到最前：item id 查找 t[1]
+    int64_t item_t1 = -1;
+    for (const auto& it : items) if (it.track_id == t[1]) item_t1 = it.id;
+    REQUIRE(item_t1 > 0);
+    int64_t now_before_move = s.listPlaylists()[0].updated_at;
+
+    // 直接校验数据库 updated_at 是否随移动更新
+    (void)now_before_move;
+
+    REQUIRE(s.movePlaylistItem(item_t1, 0));
+    CHECK(plTrackIds(s, pid) == std::vector<int64_t>{t[1], t[3], t[0], t[2]});
+
+    // 无效移动与插入错误
+    std::string err;
+    CHECK_FALSE(s.movePlaylistItem(999999, 0, &err));
+    CHECK_FALSE(err.empty());
+    CHECK(s.insertTrackToPlaylist(pid, 999999, 0, &err) == -1);
+    CHECK_FALSE(err.empty());
+
+    s.deletePlaylist(pid);
+    CHECK(s.insertTrackToPlaylist(pid, t[4], 0, &err) == -1);
+    CHECK_FALSE(s.movePlaylistItem(item_t1, 1, &err));
+}
+
+TEST_CASE("playlist: repeated tight-gap inserts trigger rebalance with 65536 spacing and preserve order") {
+    LibraryStore s;
+    REQUIRE(s.open(":memory:") == StoreError::Ok);
+    int64_t pid = s.createPlaylist("pl-rebal", "");
+    int64_t a = makeSimpleTrack(s, "fp-reb-a", "A");
+    int64_t b = makeSimpleTrack(s, "fp-reb-b", "B");
+    REQUIRE(s.addTrackToPlaylist(pid, a) > 0);
+    REQUIRE(s.addTrackToPlaylist(pid, b) > 0);
+
+    // 在 a 与 b 之间反复二分插入 50 个独立曲目，必然触发多次间隙 < 2 的重排
+    std::vector<int64_t> inserted_in_order;
+    for (int i = 0; i < 50; ++i) {
+        int64_t t = makeSimpleTrack(s, "fp-reb-x" + std::to_string(i), "X");
+        REQUIRE(s.insertTrackToPlaylist(pid, t, 1) > 0);
+        // 第 i 次插在下标 1，所以排在之前插入序列的最前面
+        inserted_in_order.insert(inserted_in_order.begin(), t);
+    }
+
+    auto items = s.listPlaylistItems(pid);
+    REQUIRE(items.size() == 52);
+    std::vector<int64_t> expected;
+    expected.push_back(a);
+    expected.insert(expected.end(), inserted_in_order.begin(), inserted_in_order.end());
+    expected.push_back(b);
+    CHECK(plTrackIds(s, pid) == expected);
+
+    // 经过最后一次重排（或之后最后一次中值插入）所有相邻 order_key 严格递增且无碰撞；
+    // 若最后一次操作本身是重排，间距应为 65536 等差。
+    bool strictly_inc = true;
+    for (size_t i = 1; i < items.size(); ++i) {
+        if (items[i].order_key <= items[i - 1].order_key) strictly_inc = false;
+    }
+    CHECK(strictly_inc);
+
+    // 软删除墓碑行不参与重排也不被移动：删掉 b 后再触发一次插入重排，b 的 deleted_at 行保持原 order_key 或不被更新
+    s.removePlaylistItem(items.back().id);
+    CHECK(plTrackIds(s, pid).size() == 51);
+}

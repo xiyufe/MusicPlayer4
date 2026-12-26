@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -23,26 +24,33 @@ struct ScanStats {
     int linked     = 0;    // 指纹命中已有 track，只新增/更新 track_files
     int skipped    = 0;    // track_files 已存在且 size/mtime 未变，只置 present=1
     int failed     = 0;    // 读元数据/指纹失败的文件数
+    bool cancelled = false; // 因 cancel 回调返回 true 而中断
 };
 
-// 枚举 root 下所有音频文件（只 stat，不打开文件内容）。
-// excludePaths 里的路径子树，每项是归一化后的绝对路径。
-std::vector<ScannedFile> enumerateFiles(
-    const std::string& utf8Root,
-    const std::vector<std::string>& excludePaths = {});
+// 进度回调参数：stage 1 = 枚举阶段，2 = 入库阶段
+struct ScanProgress {
+    int stage = 0;
+    int processed = 0;
+    int total = 0;
+    std::string current_path;
+};
 
-// 扫描整个曲库：读 library_folders 里 checked=1 的根，
-// 排除 checked=0 的子树；多 root 重叠时按 path 去重。
-// 没有 checked=1 的根时返回空 ScanStats 并打印提示。
-ScanStats scanLibrary(LibraryStore& store);
+// 返回 true 表示请求取消。回调不持有 LibraryStore 锁。
+using ScanCancelCallback = std::function<bool()>;
+// 阶段开始/结束必发，中间按约 200ms 节流。回调不持有 LibraryStore 锁。
+using ScanProgressCallback = std::function<void(const ScanProgress&)>;
 
-
-
-// 把 enumerate 的结果入库。
-// 包含：所有 track_files.present 置 0 → 逐个文件处理 → 重算 tracks.has_local_file。
-ScanStats ingestFiles(LibraryStore& store, const std::vector<ScannedFile>& files);
-
-// 串联：枚举 + 入库
-ScanStats scanDirectory(LibraryStore& store, const std::string& utf8Root);
+// 曲库扫描器：外部唯一入口是 scanLibrary。
+// enumerate / ingest 只在 scanner.cpp 内部使用，不作为公开接口暴露。
+class LibraryScanner {
+public:
+    // 完整扫描 library_folders 中 checked=1 的根（排除 checked=0 子树）并入库。
+    // 完整跑完（未取消）才结算缺席：把不在本次枚举清单里的 track_files 置 present=0；
+    // 中途取消（stats.cancelled=true）时保留已处理文件的入库结果，不结算缺席。
+    static ScanStats scanLibrary(LibraryStore& store,
+                                 const ScanCancelCallback& cancel = {},
+                                 const ScanProgressCallback& progress = {},
+                                 std::string* err = nullptr);
+};
 
 } // namespace core::library

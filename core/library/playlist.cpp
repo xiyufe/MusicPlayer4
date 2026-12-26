@@ -1,9 +1,14 @@
 #include "library_store.h"
+#include "smart_playlist.h"
+#include "order_key.h"
+#include "store_util.h"
 
 #include <sqlite3.h>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <mutex>
+#include <vector>
 #include <random>
 #include <string>
 
@@ -11,7 +16,6 @@ namespace core::library {
 
 namespace {
 
-constexpr int64_t kOrderKeyStep = 65536;
 
 std::string generateUuid() {
     static std::mutex m;
@@ -102,165 +106,118 @@ ReconcileStats resolvePendingItems(sqlite3* db,
 } // namespace
 
 int64_t LibraryStore::createPlaylist(const std::string& name,
-                                     const std::string& description) {
+                                      const std::string& description,
+                                      std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!db_) return -1;
-    if (name.empty()) return -1;
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "createPlaylist"); return -1; }
+    if (name.empty()) { detail::setErr(err, "createPlaylist: name is empty"); return -1; }
 
     const std::string uid = generateUuid();
     const int64_t now = nowMs();
-
-    sqlite3_stmt* stmt = nullptr;
-    const char* sql =
+    detail::Stmt s(db_,
         "INSERT INTO playlists(uid, name, description, kind, "
         "  created_at, updated_at, updated_by) "
-        "VALUES (?, ?, ?, 'manual', ?, ?, 'local');";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "createPlaylist prepare: %s\n", sqlite3_errmsg(db_));
-        return -1;
-    }
-    sqlite3_bind_text(stmt, 1, uid.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, name.c_str(), -1, SQLITE_TRANSIENT);
-    if (description.empty()) sqlite3_bind_null(stmt, 3);
-    else sqlite3_bind_text(stmt, 3, description.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 4, now);
-    sqlite3_bind_int64(stmt, 5, now);
-
-    int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    if (rc != SQLITE_DONE) {
-        std::fprintf(stderr, "createPlaylist step: %s\n", sqlite3_errmsg(db_));
+        "VALUES (?, ?, ?, 'manual', ?, ?, 'local');");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "createPlaylist prepare", s.lastError()); return -1; }
+    s.bind(1, uid);
+    s.bind(2, name);
+    if (description.empty()) s.bindNull(3); else s.bind(3, description);
+    s.bind(4, now);
+    s.bind(5, now);
+    if (!s.exec()) {
+        detail::setSqliteErr(db_, err, "createPlaylist step", s.lastError());
         return -1;
     }
     return sqlite3_last_insert_rowid(db_);
 }
 
-void LibraryStore::deletePlaylist(int64_t playlist_id) {
+bool LibraryStore::deletePlaylist(int64_t playlist_id, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!db_) return;
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "deletePlaylist"); return false; }
 
     const int64_t now = nowMs();
-
-    sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
-    bool ok = true;
+    detail::ScopedTx tx(db_, err);
+    if (!tx.ok()) return false;
 
     {
-        sqlite3_stmt* stmt = nullptr;
-        const char* sql =
-            "UPDATE playlists SET deleted_at = ?, updated_at = ?, "
-            "  updated_by = 'local' "
-            "WHERE id = ? AND deleted_at IS NULL;";
-        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-            std::fprintf(stderr, "deletePlaylist prepare (playlists): %s\n",
-                         sqlite3_errmsg(db_));
-            ok = false;
-        } else {
-            sqlite3_bind_int64(stmt, 1, now);
-            sqlite3_bind_int64(stmt, 2, now);
-            sqlite3_bind_int64(stmt, 3, playlist_id);
-            int rc = sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-            if (rc != SQLITE_DONE) {
-                std::fprintf(stderr, "deletePlaylist step (playlists): %s\n",
-                             sqlite3_errmsg(db_));
-                ok = false;
-            }
-        }
+        detail::Stmt s(db_,
+            "UPDATE playlists SET deleted_at = ?, updated_at = ?, updated_by = 'local' "
+            "WHERE id = ? AND deleted_at IS NULL;");
+        if (!s.valid()) { detail::setSqliteErr(db_, err, "deletePlaylist playlists prepare", s.lastError()); return false; }
+        s.bind(1, now); s.bind(2, now); s.bind(3, playlist_id);
+        if (!s.exec()) { detail::setSqliteErr(db_, err, "deletePlaylist playlists step", s.lastError()); return false; }
     }
-    if (ok) {
-        sqlite3_stmt* stmt = nullptr;
-        const char* sql =
-            "UPDATE playlist_items SET deleted_at = ?, updated_at = ?, "
-            "  updated_by = 'local' "
-            "WHERE playlist_id = ? AND deleted_at IS NULL;";
-        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-            std::fprintf(stderr, "deletePlaylist prepare (items): %s\n",
-                         sqlite3_errmsg(db_));
-            ok = false;
-        } else {
-            sqlite3_bind_int64(stmt, 1, now);
-            sqlite3_bind_int64(stmt, 2, now);
-            sqlite3_bind_int64(stmt, 3, playlist_id);
-            int rc = sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-            if (rc != SQLITE_DONE) {
-                std::fprintf(stderr, "deletePlaylist step (items): %s\n",
-                             sqlite3_errmsg(db_));
-                ok = false;
-            }
-        }
+    {
+        detail::Stmt s(db_,
+            "UPDATE playlist_items SET deleted_at = ?, updated_at = ?, updated_by = 'local' "
+            "WHERE playlist_id = ? AND deleted_at IS NULL;");
+        if (!s.valid()) { detail::setSqliteErr(db_, err, "deletePlaylist items prepare", s.lastError()); return false; }
+        s.bind(1, now); s.bind(2, now); s.bind(3, playlist_id);
+        if (!s.exec()) { detail::setSqliteErr(db_, err, "deletePlaylist items step", s.lastError()); return false; }
     }
-
-    if (ok) {
-        sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
-    } else {
-        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
-    }
+    return tx.commit();
 }
 
-void LibraryStore::renamePlaylist(int64_t playlist_id, const std::string& new_name) {
+bool LibraryStore::renamePlaylist(int64_t playlist_id, const std::string& new_name, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!db_) return;
-    if (new_name.empty()) return;
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "renamePlaylist"); return false; }
+    if (new_name.empty()) return true;   // 按约定空名静默 no-op
 
     const int64_t now = nowMs();
-    sqlite3_stmt* stmt = nullptr;
-    const char* sql =
+    detail::Stmt s(db_,
         "UPDATE playlists SET name = ?, updated_at = ?, updated_by = 'local' "
-        "WHERE id = ? AND deleted_at IS NULL;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "renamePlaylist prepare: %s\n", sqlite3_errmsg(db_));
-        return;
-    }
-    sqlite3_bind_text(stmt, 1, new_name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, now);
-    sqlite3_bind_int64(stmt, 3, playlist_id);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+        "WHERE id = ? AND deleted_at IS NULL;");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "renamePlaylist prepare", s.lastError()); return false; }
+    s.bind(1, new_name); s.bind(2, now); s.bind(3, playlist_id);
+    if (!s.exec()) { detail::setSqliteErr(db_, err, "renamePlaylist step", s.lastError()); return false; }
+    return true;
 }
 
-std::vector<PlaylistInfo> LibraryStore::listPlaylists() {
+std::vector<PlaylistInfo> LibraryStore::listPlaylists(std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
     std::vector<PlaylistInfo> out;
-    if (!db_) return out;
+    if (!db_) { detail::setSqliteErr(nullptr, err, "listPlaylists"); return out; }
 
-    const char* sql =
+    detail::Stmt s(db_,
         "SELECT p.id, p.uid, p.name, COALESCE(p.description, ''), p.kind, "
         "  (SELECT COUNT(*) FROM playlist_items pi "
         "   WHERE pi.playlist_id = p.id AND pi.deleted_at IS NULL), "
         "  p.created_at, p.updated_at "
         "FROM playlists p "
         "WHERE p.deleted_at IS NULL "
-        "ORDER BY p.updated_at DESC, p.id DESC;";
+        "ORDER BY p.updated_at DESC, p.id DESC;");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "listPlaylists prepare", s.lastError()); return out; }
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "listPlaylists prepare: %s\n", sqlite3_errmsg(db_));
-        return out;
-    }
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    while (s.step()) {
         PlaylistInfo r;
-        r.id = sqlite3_column_int64(stmt, 0);
-        colText(&r.uid, stmt, 1);
-        colText(&r.name, stmt, 2);
-        colText(&r.description, stmt, 3);
-        colText(&r.kind, stmt, 4);
-        r.item_count = sqlite3_column_int(stmt, 5);
-        r.created_at = sqlite3_column_int64(stmt, 6);
-        r.updated_at = sqlite3_column_int64(stmt, 7);
+        r.id = s.colInt64(0);
+        r.uid = s.colText(1);
+        r.name = s.colText(2);
+        r.description = s.colText(3);
+        r.kind = s.colText(4);
+        r.item_count = s.colInt(5);
+        r.created_at = s.colInt64(6);
+        r.updated_at = s.colInt64(7);
         out.push_back(std::move(r));
     }
-    sqlite3_finalize(stmt);
+    if (s.hasError()) {
+        out.clear();
+        detail::setSqliteErr(db_, err, "listPlaylists step", s.lastError());
+    }
     return out;
 }
 
-std::vector<PlaylistItemRow> LibraryStore::listPlaylistItems(int64_t playlist_id) {
+std::vector<PlaylistItemRow> LibraryStore::listPlaylistItems(int64_t playlist_id, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
     std::vector<PlaylistItemRow> out;
-    if (!db_) return out;
+    if (!db_) { detail::setSqliteErr(nullptr, err, "listPlaylistItems"); return out; }
 
-    const char* sql =
+    detail::Stmt s(db_,
         "SELECT pi.id, pi.uid, pi.order_key, COALESCE(pi.track_id, -1), "
         "  COALESCE(pi.ref_fingerprint, ''), COALESCE(pi.ref_file_name, ''), "
         "  pi.added_at, "
@@ -272,172 +229,308 @@ std::vector<PlaylistItemRow> LibraryStore::listPlaylistItems(int64_t playlist_id
         "LEFT JOIN artists ar ON ar.id = t.primary_artist_id "
         "LEFT JOIN albums al ON al.id = t.album_id "
         "WHERE pi.playlist_id = ? AND pi.deleted_at IS NULL "
-        "ORDER BY pi.order_key;";
+        "ORDER BY pi.order_key, pi.id;");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "listPlaylistItems prepare", s.lastError()); return out; }
+    s.bind(1, playlist_id);
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "listPlaylistItems prepare: %s\n", sqlite3_errmsg(db_));
-        return out;
-    }
-    sqlite3_bind_int64(stmt, 1, playlist_id);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    while (s.step()) {
         PlaylistItemRow r;
-        r.id = sqlite3_column_int64(stmt, 0);
-        colText(&r.uid, stmt, 1);
-        r.order_key = sqlite3_column_int64(stmt, 2);
-        r.track_id = sqlite3_column_int64(stmt, 3);
-        colText(&r.ref_fingerprint, stmt, 4);
-        colText(&r.ref_file_name, stmt, 5);
-        r.added_at = sqlite3_column_int64(stmt, 6);
-        colText(&r.title, stmt, 7);
-        colText(&r.artist_name, stmt, 8);
-        colText(&r.album_title, stmt, 9);
-        r.duration_ms = sqlite3_column_int64(stmt, 10);
-        r.has_local_file = sqlite3_column_int(stmt, 11);
+        r.id = s.colInt64(0);
+        r.uid = s.colText(1);
+        r.order_key = s.colInt64(2);
+        r.track_id = s.colInt64(3);
+        r.ref_fingerprint = s.colText(4);
+        r.ref_file_name = s.colText(5);
+        r.added_at = s.colInt64(6);
+        r.title = s.colText(7);
+        r.artist_name = s.colText(8);
+        r.album_title = s.colText(9);
+        r.duration_ms = s.colInt64(10);
+        r.has_local_file = s.colInt(11);
         out.push_back(std::move(r));
     }
-    sqlite3_finalize(stmt);
+    if (s.hasError()) {
+        out.clear();
+        detail::setSqliteErr(db_, err, "listPlaylistItems step", s.lastError());
+    }
     return out;
 }
 
-int64_t LibraryStore::addTrackToPlaylist(int64_t playlist_id, int64_t track_id) {
+namespace {
+
+struct PlItemLite {
+    int64_t id = 0;
+    int64_t order_key = 0;
+};
+
+bool loadPlaylistItemIdsAndKeysLocked(sqlite3* db, int64_t playlist_id,
+                                      std::vector<PlItemLite>& items, std::string* err) {
+    items.clear();
+    detail::Stmt s(db,
+        "SELECT id, order_key FROM playlist_items "
+        "WHERE playlist_id = ? AND deleted_at IS NULL ORDER BY order_key, id;");
+    if (!s.valid()) {
+        detail::setSqliteErr(db, err, "loadPlaylistItems prepare", s.lastError());
+        return false;
+    }
+    s.bind(1, playlist_id);
+    while (s.step()) {
+        PlItemLite it;
+        it.id = s.colInt64(0);
+        it.order_key = s.colInt64(1);
+        items.push_back(it);
+    }
+    if (s.hasError()) {
+        detail::setSqliteErr(db, err, "loadPlaylistItems step", s.lastError());
+        return false;
+    }
+    return true;
+}
+
+bool touchPlaylistLocked(sqlite3* db, int64_t playlist_id, int64_t now, std::string* err) {
+    detail::Stmt u(db,
+        "UPDATE playlists SET updated_at = ?, updated_by = 'local' WHERE id = ?;");
+    if (!u.valid()) {
+        detail::setSqliteErr(db, err, "touchPlaylist prepare", u.lastError());
+        return false;
+    }
+    u.bind(1, now);
+    u.bind(2, playlist_id);
+    if (!u.exec()) {
+        detail::setSqliteErr(db, err, "touchPlaylist step", u.lastError());
+        return false;
+    }
+    return true;
+}
+
+bool updatePlaylistItemOrderKeyLocked(sqlite3* db, int64_t item_id, int64_t ok,
+                                      int64_t now, std::string* err) {
+    detail::Stmt u(db,
+        "UPDATE playlist_items SET order_key = ?, updated_at = ?, updated_by = 'local' "
+        "WHERE id = ? AND deleted_at IS NULL;");
+    if (!u.valid()) {
+        detail::setSqliteErr(db, err, "updatePlaylistItemOrderKey prepare", u.lastError());
+        return false;
+    }
+    u.bind(1, ok);
+    u.bind(2, now);
+    u.bind(3, item_id);
+    if (!u.exec()) {
+        detail::setSqliteErr(db, err, "updatePlaylistItemOrderKey step", u.lastError());
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int64_t LibraryStore::addTrackToPlaylist(int64_t playlist_id, int64_t track_id, std::string* err) {
+    return insertTrackToPlaylist(playlist_id, track_id,
+                                 std::numeric_limits<size_t>::max(), err);
+}
+
+int64_t LibraryStore::insertTrackToPlaylist(int64_t playlist_id, int64_t track_id,
+                                            size_t index, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!db_) return -1;
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "insertTrackToPlaylist"); return -1; }
+
+    // 校验 playlist 存在且未删除
+    {
+        detail::Stmt chk(db_,
+            "SELECT 1 FROM playlists WHERE id = ? AND deleted_at IS NULL;");
+        if (!chk.valid()) {
+            detail::setSqliteErr(db_, err, "playlist exists prepare", chk.lastError());
+            return -1;
+        }
+        chk.bind(1, playlist_id);
+        if (!chk.step()) {
+            if (chk.hasError()) detail::setSqliteErr(db_, err, "playlist exists step", chk.lastError());
+            else detail::setErr(err, "insertTrackToPlaylist: playlist does not exist or is deleted");
+            return -1;
+        }
+    }
 
     // 读 track 的 fingerprint 和第一个 present=1 的 file_name（为跨设备同步准备 ref_* 字段）
     std::string ref_fingerprint;
     std::string ref_file_name;
     {
-        sqlite3_stmt* stmt = nullptr;
-        const char* sql =
+        detail::Stmt f(db_,
             "SELECT COALESCE(t.fingerprint, ''), "
             "       COALESCE((SELECT tf.file_name FROM track_files tf "
             "                 WHERE tf.track_id = t.id AND tf.present = 1 "
             "                 ORDER BY tf.file_path LIMIT 1), '') "
-            "FROM tracks t WHERE t.id = ?;";
-        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, track_id);
-            if (sqlite3_step(stmt) == SQLITE_ROW) {
-                colText(&ref_fingerprint, stmt, 0);
-                colText(&ref_file_name, stmt, 1);
-            }
-            sqlite3_finalize(stmt);
+            "FROM tracks t WHERE t.id = ?;");
+        if (!f.valid()) {
+            detail::setSqliteErr(db_, err, "insertTrackToPlaylist track prepare", f.lastError());
+            return -1;
         }
+        f.bind(1, track_id);
+        if (!f.step()) {
+            if (f.hasError()) detail::setSqliteErr(db_, err, "insertTrackToPlaylist track step", f.lastError());
+            else detail::setErr(err, "insertTrackToPlaylist: track_id does not exist");
+            return -1;
+        }
+        ref_fingerprint = f.colText(0);
+        ref_file_name = f.colText(1);
     }
 
-    // 算新的 order_key：末尾追加 = max + 65536
-    int64_t last_order_key = 0;
-    {
-        sqlite3_stmt* stmt = nullptr;
-        const char* sql =
-            "SELECT COALESCE(MAX(order_key), 0) FROM playlist_items "
-            "WHERE playlist_id = ? AND deleted_at IS NULL;";
-        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, playlist_id);
-            if (sqlite3_step(stmt) == SQLITE_ROW) {
-                last_order_key = sqlite3_column_int64(stmt, 0);
-            }
-            sqlite3_finalize(stmt);
-        }
-    }
-    const int64_t new_order_key = last_order_key + kOrderKeyStep;
+    std::vector<PlItemLite> items;
+    if (!loadPlaylistItemIdsAndKeysLocked(db_, playlist_id, items, err)) return -1;
+    if (index > items.size()) index = items.size();
+
+    std::vector<int64_t> keys;
+    keys.reserve(items.size());
+    for (const auto& it : items) keys.push_back(it.order_key);
+    OrderKeyPlan plan = planInsertOrderKey(keys, index);
+
+    detail::ScopedTx tx(db_, err);
+    if (!tx.ok()) return -1;
 
     const std::string uid = generateUuid();
     const int64_t now = nowMs();
+    int64_t new_item_id = -1;
 
-    sqlite3_stmt* stmt = nullptr;
-    const char* sql =
-        "INSERT INTO playlist_items(uid, playlist_id, order_key, track_id, "
-        "  ref_fingerprint, ref_file_name, "
-        "  added_at, updated_at, updated_by) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local');";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "addTrackToPlaylist prepare: %s\n", sqlite3_errmsg(db_));
-        return -1;
-    }
-    sqlite3_bind_text(stmt, 1, uid.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, playlist_id);
-    sqlite3_bind_int64(stmt, 3, new_order_key);
-    sqlite3_bind_int64(stmt, 4, track_id);
-    if (ref_fingerprint.empty()) sqlite3_bind_null(stmt, 5);
-    else sqlite3_bind_text(stmt, 5, ref_fingerprint.c_str(), -1, SQLITE_TRANSIENT);
-    if (ref_file_name.empty()) sqlite3_bind_null(stmt, 6);
-    else sqlite3_bind_text(stmt, 6, ref_file_name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 7, now);
-    sqlite3_bind_int64(stmt, 8, now);
+    auto doInsert = [&](int64_t ok) -> int64_t {
+        detail::Stmt ins(db_,
+            "INSERT INTO playlist_items(uid, playlist_id, order_key, track_id, "
+            "  ref_fingerprint, ref_file_name, added_at, updated_at, updated_by) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local');");
+        if (!ins.valid()) {
+            detail::setSqliteErr(db_, err, "insertTrackToPlaylist prepare", ins.lastError());
+            return -1;
+        }
+        ins.bind(1, uid);
+        ins.bind(2, playlist_id);
+        ins.bind(3, ok);
+        ins.bind(4, track_id);
+        if (ref_fingerprint.empty()) ins.bindNull(5); else ins.bind(5, ref_fingerprint);
+        if (ref_file_name.empty()) ins.bindNull(6); else ins.bind(6, ref_file_name);
+        ins.bind(7, now);
+        ins.bind(8, now);
+        if (!ins.exec()) {
+            detail::setSqliteErr(db_, err, "insertTrackToPlaylist step", ins.lastError());
+            return -1;
+        }
+        return sqlite3_last_insert_rowid(db_);
+    };
 
-    int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    if (rc == SQLITE_CONSTRAINT) {
-        std::fprintf(stderr,
-            "addTrackToPlaylist: constraint failed (playlist=%lld, track=%lld): %s\n",
-            static_cast<long long>(playlist_id),
-            static_cast<long long>(track_id),
-            sqlite3_errmsg(db_));
-        return -1;
-    }
-    if (rc != SQLITE_DONE) {
-        std::fprintf(stderr, "addTrackToPlaylist step: %s\n", sqlite3_errmsg(db_));
-        return -1;
-    }
-
-    // 更新 playlist 的 updated_at
-    {
-        sqlite3_stmt* up = nullptr;
-        const char* usql =
-            "UPDATE playlists SET updated_at = ?, updated_by = 'local' WHERE id = ?;";
-        if (sqlite3_prepare_v2(db_, usql, -1, &up, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(up, 1, now);
-            sqlite3_bind_int64(up, 2, playlist_id);
-            sqlite3_step(up);
-            sqlite3_finalize(up);
+    if (!plan.need_rebalance) {
+        new_item_id = doInsert(plan.single_key);
+        if (new_item_id < 0) return -1;
+    } else {
+        // 整表重排：受影响条目（含移动位置变化的新行与既有行）统一写 order_key 和 updated_at
+        std::vector<int64_t> final_ids;
+        final_ids.reserve(items.size() + 1);
+        for (size_t i = 0; i < index; ++i) final_ids.push_back(items[i].id);
+        final_ids.push_back(-1);
+        for (size_t i = index; i < items.size(); ++i) final_ids.push_back(items[i].id);
+        for (size_t i = 0; i < final_ids.size(); ++i) {
+            if (final_ids[i] == -1) {
+                new_item_id = doInsert(plan.all_keys[i]);
+                if (new_item_id < 0) return -1;
+            } else {
+                if (!updatePlaylistItemOrderKeyLocked(db_, final_ids[i], plan.all_keys[i], now, err)) {
+                    return -1;
+                }
+            }
         }
     }
 
-    return sqlite3_last_insert_rowid(db_);
+    if (!touchPlaylistLocked(db_, playlist_id, now, err)) return -1;
+    if (!tx.commit()) return -1;
+    return new_item_id;
 }
 
-void LibraryStore::removePlaylistItem(int64_t item_id) {
+bool LibraryStore::movePlaylistItem(int64_t item_id, size_t new_index, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!db_) return;
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "movePlaylistItem"); return false; }
+
+    int64_t playlist_id = -1;
+    {
+        detail::Stmt s(db_,
+            "SELECT playlist_id FROM playlist_items WHERE id = ? AND deleted_at IS NULL;");
+        if (!s.valid()) {
+            detail::setSqliteErr(db_, err, "movePlaylistItem lookup prepare", s.lastError());
+            return false;
+        }
+        s.bind(1, item_id);
+        if (s.step()) playlist_id = s.colInt64(0);
+        else {
+            if (s.hasError()) detail::setSqliteErr(db_, err, "movePlaylistItem lookup step", s.lastError());
+            else detail::setErr(err, "movePlaylistItem: item not found or deleted");
+            return false;
+        }
+    }
+
+    std::vector<PlItemLite> items;
+    if (!loadPlaylistItemIdsAndKeysLocked(db_, playlist_id, items, err)) return false;
+    size_t cur_idx = items.size();
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].id == item_id) { cur_idx = i; break; }
+    }
+    if (cur_idx == items.size() || items.empty()) {
+        detail::setErr(err, "movePlaylistItem: item not in active list");
+        return false;
+    }
+    if (new_index >= items.size()) new_index = items.size() - 1;
+
+    std::vector<PlItemLite> final_items = items;
+    PlItemLite moved = final_items[cur_idx];
+    final_items.erase(final_items.begin() + static_cast<std::ptrdiff_t>(cur_idx));
+    final_items.insert(final_items.begin() + static_cast<std::ptrdiff_t>(new_index), moved);
+
+    std::vector<int64_t> others_keys;
+    others_keys.reserve(final_items.size() - 1);
+    for (const auto& it : final_items) {
+        if (it.id != moved.id) others_keys.push_back(it.order_key);
+    }
+    OrderKeyPlan plan = planMoveOrderKey(others_keys, new_index);
+    const int64_t now = nowMs();
+
+    detail::ScopedTx tx(db_, err);
+    if (!tx.ok()) return false;
+    if (!plan.need_rebalance) {
+        if (!updatePlaylistItemOrderKeyLocked(db_, moved.id, plan.single_key, now, err)) return false;
+    } else {
+        for (size_t i = 0; i < final_items.size(); ++i) {
+            if (!updatePlaylistItemOrderKeyLocked(db_, final_items[i].id, plan.all_keys[i], now, err)) {
+                return false;
+            }
+        }
+    }
+    if (!touchPlaylistLocked(db_, playlist_id, now, err)) return false;
+    return tx.commit();
+}
+
+bool LibraryStore::removePlaylistItem(int64_t item_id, std::string* err) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "removePlaylistItem"); return false; }
 
     const int64_t now = nowMs();
-    sqlite3_stmt* stmt = nullptr;
-    const char* sql =
-        "UPDATE playlist_items SET deleted_at = ?, updated_at = ?, "
-        "  updated_by = 'local' "
-        "WHERE id = ? AND deleted_at IS NULL;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "removePlaylistItem prepare: %s\n", sqlite3_errmsg(db_));
-        return;
-    }
-    sqlite3_bind_int64(stmt, 1, now);
-    sqlite3_bind_int64(stmt, 2, now);
-    sqlite3_bind_int64(stmt, 3, item_id);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+    detail::Stmt s(db_,
+        "UPDATE playlist_items SET deleted_at = ?, updated_at = ?, updated_by = 'local' "
+        "WHERE id = ? AND deleted_at IS NULL;");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "removePlaylistItem prepare", s.lastError()); return false; }
+    s.bind(1, now); s.bind(2, now); s.bind(3, item_id);
+    if (!s.exec()) { detail::setSqliteErr(db_, err, "removePlaylistItem step", s.lastError()); return false; }
+    return true;
 }
 
-void LibraryStore::setPlaylistItemTrackId(int64_t item_id, int64_t track_id) {
+bool LibraryStore::setPlaylistItemTrackId(int64_t item_id, int64_t track_id, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!db_) return;
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "setPlaylistItemTrackId"); return false; }
 
-    // 不动 updated_at / updated_by —— track_id 是本机映射，对端不需要，
-    // 也不应该触发再同步。
-    sqlite3_stmt* stmt = nullptr;
-    const char* sql =
+    detail::Stmt s(db_,
         "UPDATE playlist_items SET track_id = ? "
-        "WHERE id = ? AND deleted_at IS NULL;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "setPlaylistItemTrackId prepare: %s\n",
-                     sqlite3_errmsg(db_));
-        return;
-    }
-    sqlite3_bind_int64(stmt, 1, track_id);
-    sqlite3_bind_int64(stmt, 2, item_id);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+        "WHERE id = ? AND deleted_at IS NULL;");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "setPlaylistItemTrackId prepare", s.lastError()); return false; }
+    s.bind(1, track_id); s.bind(2, item_id);
+    if (!s.exec()) { detail::setSqliteErr(db_, err, "setPlaylistItemTrackId step", s.lastError()); return false; }
+    return true;
 }
 
 ReconcileStats LibraryStore::reconcilePlaylistItems(int64_t playlist_id) {
@@ -495,6 +588,71 @@ ReconcileStats LibraryStore::reconcileAllPlaylistItems() {
     }
 
     return resolvePendingItems(db_, pending);
+}
+
+int64_t LibraryStore::createSmartPlaylist(const std::string& name, const std::string& smart_query_json,
+                                           const std::string& description, std::string* err) {
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "createSmartPlaylist"); return -1; }
+    if (name.empty()) { detail::setErr(err, "createSmartPlaylist: name is empty"); return -1; }
+
+    CompiledSmartQuery compiled;
+    std::string cErr;
+    if (!compileSmartQuery(smart_query_json, compiled, &cErr)) {
+        detail::setErr(err, "createSmartPlaylist: " + cErr);
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    detail::ScopedTx tx(db_, err);
+    if (!tx.ok()) return -1;
+    const std::string uid = generateUuid();
+    const int64_t now = nowMs();
+    detail::Stmt s(db_,
+        "INSERT INTO playlists(uid, name, description, kind, smart_query, "
+        "  created_at, updated_at, updated_by) "
+        "VALUES (?, ?, ?, 'smart', ?, ?, ?, 'local');");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "createSmartPlaylist prepare", s.lastError()); return -1; }
+    s.bind(1, uid);
+    s.bind(2, name);
+    if (description.empty()) s.bindNull(3); else s.bind(3, description);
+    s.bind(4, smart_query_json);
+    s.bind(5, now);
+    s.bind(6, now);
+    if (!s.exec()) { detail::setSqliteErr(db_, err, "createSmartPlaylist step", s.lastError()); return -1; }
+    int64_t id = sqlite3_last_insert_rowid(db_);
+    if (!tx.commit()) return -1;
+    return id;
+}
+
+bool LibraryStore::setSmartPlaylistQuery(int64_t playlist_id, const std::string& smart_query_json,
+                                         std::string* err) {
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "setSmartPlaylistQuery"); return false; }
+
+    CompiledSmartQuery compiled;
+    std::string cErr;
+    if (!compileSmartQuery(smart_query_json, compiled, &cErr)) {
+        detail::setErr(err, "setSmartPlaylistQuery: " + cErr);
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    detail::ScopedTx tx(db_, err);
+    if (!tx.ok()) return false;
+    detail::Stmt s(db_,
+        "UPDATE playlists SET kind = 'smart', smart_query = ?, updated_at = ?, updated_by = 'local' "
+        "WHERE id = ? AND deleted_at IS NULL;");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "setSmartPlaylistQuery prepare", s.lastError()); return false; }
+    s.bind(1, smart_query_json);
+    s.bind(2, nowMs());
+    s.bind(3, playlist_id);
+    if (!s.exec()) { detail::setSqliteErr(db_, err, "setSmartPlaylistQuery step", s.lastError()); return false; }
+    if (sqlite3_changes(db_) != 1) {
+        detail::setErr(err, "setSmartPlaylistQuery: playlist not found or deleted");
+        return false;
+    }
+    return tx.commit();
 }
 
 } // namespace core::library

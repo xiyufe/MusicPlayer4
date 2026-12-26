@@ -12,8 +12,18 @@ namespace core::library {
 struct TrackMetadata {
     std::string title;
     std::vector<std::string> artists;
+    // 与 artists 一一对应：true = 由 feat./ft./featuring 拆分出的客串艺术家（track_artists.role='featured'），
+    // false = 主演唱艺术家（role='main'）。
+    std::vector<bool> artist_is_featured;
+    // 来自 COMPOSER / REMIXER 标签，分别对应 role='composer' / 'remixer'
+    std::vector<std::string> composers;
+    std::vector<std::string> remixers;
     std::string album;
     std::string album_artist;
+
+    // 原始标签是否缺失（false 时 title/artists 已被兜底填充，计算 work_key 需按未知作品处理）
+    bool title_tag_missing = false;
+    bool artist_tag_missing = false;
     std::vector<std::string> genres;           // 原始流派字符串（可能含分隔符，拆分在 scanner 做）
 
     int    track_no    = 0;

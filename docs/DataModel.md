@@ -49,6 +49,8 @@ CREATE INDEX idx_genres_sort ON genres(sort_name);
 | `\|` | `Rock \| Pop` | 少见但存在，拆无风险 |
 
 
+> **Schema 版本约定（当前开发阶段）**：所有历史迁移（v2–v5）已归并为单一 `v1` 完整建库脚本（`schema_version = 1`）。`tracks.work_key` 为 `NOT NULL CHECK (length(work_key) > 0)`，`play_history.work_key` 为 `NOT NULL`（写入时按当时标签算好并冻结）。打开存在非 1 版本号或残留业务表的旧库会拒绝打开，测试时删除数据库重扫即可。
+
 ### 1.2 专辑
 
 ```sql
@@ -78,8 +80,8 @@ CREATE TABLE tracks (
     id          INTEGER PRIMARY KEY,
     -- 曲目身份指纹 = 创建这条曲目时那个文件的指纹
     fingerprint TEXT    NOT NULL UNIQUE,
-    -- 统计聚合键 = 艺术家+标题 的签名
-    work_key    TEXT    NOT NULL,
+    -- 统计聚合键：已知作品 = 艺术家+\x1f+标题；缺艺术家或标题标签 = '未知'+\x1f+fingerprint
+    work_key    TEXT    NOT NULL CHECK (length(work_key) > 0),
 
     album_id    INTEGER REFERENCES albums(id) ON DELETE SET NULL,
 
@@ -121,7 +123,7 @@ CREATE INDEX idx_tracks_album   ON tracks(album_id);
 CREATE INDEX idx_tracks_artist  ON tracks(primary_artist_id);
 CREATE INDEX idx_tracks_added   ON tracks(added_at DESC);
 CREATE INDEX idx_tracks_missing ON tracks(id) WHERE has_local_file = 0;
-CREATE INDEX idx_tracks_workkey ON tracks(work_key) WHERE work_key IS NOT NULL;
+CREATE INDEX idx_tracks_workkey ON tracks(work_key);  -- work_key NOT NULL，全表索引即可
 CREATE INDEX idx_tracks_title_sort ON tracks(title_sort);
 CREATE INDEX idx_tracks_album_order ON tracks(album_id, disc_no, track_no);
 ```
@@ -199,6 +201,14 @@ CREATE INDEX idx_track_artists_artist ON track_artists(artist_id, role);
 ```
 
 这张表属于 `tracks` 的一部分，随曲目整体替换。
+
+`role` 取值与来源（`position` 在各自 `role` 组内从 0 递增）：
+- `'main'`：来自 `ARTIST`/`ARTISTS` 标签中除 `feat.`/`ft.`/`featuring` 之后的名字段（`/`、`&`、`;`、`、`、`×` 拆分也归 `'main'`）。
+- `'featured'`：`ARTIST`/`ARTISTS` 中由 `feat.`/`ft.`/`featuring` 拆出的客串演唱者（同一名字同时作为主唱和客串出现时以 `'main'` 为准）。`tracks.primary_artist_id` 取 `role='main'` 中 `position` 最小的一位。
+- `'composer'`：来自 `COMPOSER`（ID3 `TCOM` / Vorbis `COMPOSER`）标签拆分。
+- `'remixer'`：来自 `REMIXER`（ID3 `TPE4` / `TXXX:REMIXER`）标签拆分。
+
+查询口径约定（已统一为全角色）：`listArtists` 的 `track_count` 与 `listTracksByArtist(artist_id)` **都统计该艺术家以任意角色（`main` / `featured` / `composer` / `remixer`）参与的曲目**，因此卡片上的 `track_count` 与点进艺术家后的列表条数严格一致（按不同 `track_id` 去重）。
 
 ```sql
 CREATE TABLE track_genres (
@@ -280,14 +290,17 @@ CREATE INDEX idx_items_pending ON playlist_items(playlist_id)
       AND ref_fingerprint IS NOT NULL AND ref_fingerprint != '';
 ```
 
-缺失标记：曲库没有文件时兜底显示的行灰显；每次打开某个播放列表时，检查是否有缺失的曲目，有就拿 ref_fingerprint 找对应的 tracks.fingerprint ,匹配上就填上 track_id。
-
-playlist_items 重新登记的时机是「条目从对端同步进来之后、首次显示之前」：命中就写入本机 `track_id`，不命中就留 NULL。
+playlist_items 重新登记的一个时机是「条目从对端同步进来之后、首次显示之前」：命中就写入本机 `track_id`，不命中就留 NULL。
 
 移除曲目时 `track_id` 置 NULL（`ON DELETE SET NULL`），条目退回 `ref_*` 显示并标缺失。
 
 最差的情况，65536 的间隔最多只能插入16次，`order_key` 可能插不进去的处理：  
 每次插入后检查间隙，检测到间隙 < 2 时，重排该 playlist 的所有 order_key（65536, 131072, 196608...），更新所有行的 `updated_at`。
+
+core 播放列表中间插入/移动接口（`LibraryStore`）：
+- `insertTrackToPlaylist(playlist_id, track_id, index, err)`（`addTrackToPlaylist` 等价于传末尾下标调用它）：`playlist` 必须存在且未删除、`track_id` 必须在 `tracks` 中；`index` 夹取到 `[0, 有效条目数]`，写 `ref_fingerprint`/`ref_file_name`；软删除行（`deleted_at IS NOT NULL`）不参与插入位置计算也不被重排。
+- `movePlaylistItem(item_id, new_index, err)`：在未删除条目中移动到新下标（夹取到 `[0, n-1]`），找不到已删除或不存在条目返回 `false` 并写 `err`。
+- 两者都在同一事务中更新受影响条目的 `order_key`、`updated_at`、`updated_by='local'` 和父表 `playlists.updated_at`、`updated_by='local'`（重排时同样更新 `updated_at`，见上）。
 
 当删除一个 playlist 时：
 
@@ -312,35 +325,33 @@ COMMIT;
 ```sql
 CREATE TABLE play_queue (
     id        INTEGER PRIMARY KEY,
-    uid       TEXT    NOT NULL UNIQUE,    -- 条目稳定身份，侧表关联用
+    uid       TEXT    NOT NULL UNIQUE,    -- 条目稳定身份（play_queue_meta 的 current 按此关联）
     order_key INTEGER NOT NULL,           -- 稀疏排序键，初始间隔 65536
     track_id  INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+    file_name TEXT,                       -- 文件名快照（入队时写入；track_id 为 NULL 时兜底显示）
     origin    TEXT    NOT NULL CHECK (origin IN ('user','play_next','context','shuffle')),
     added_at  INTEGER NOT NULL
 );
 -- 队列顺序查询主索引
 CREATE INDEX idx_play_queue_order ON play_queue(order_key ASC);
 
-origin TEXT NOT NULL CHECK (origin IN ('user','play_next','context','shuffle'))
--- 侧表按队列条目的 uid 关联，不按 play_queue.id
-CREATE TABLE play_queue_sources (
-    entry_uid TEXT PRIMARY KEY REFERENCES play_queue(uid) ON DELETE CASCADE,
-    path      TEXT NOT NULL          -- 绝对路径，本机唯一
-);
-
--- 队列的少量标量状态。目前只有一项：当前播放到哪一条（按条目 uid 记）
+-- 队列的少量标量状态：current_uid 记录当前播放到哪一条（值存 uid），position_ms 记其播放位置
 CREATE TABLE play_queue_meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    position_ms INTEGER NOT NULL
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    position_ms INTEGER     NOT NULL    DEFAULT 0
 );
 ```
 
 播放队列的重排策略和播放列表一致。
 
-`track_id` 为 NULL 表示"曲库没有这一首"，此时条目没有标签可读，界面显示文件名。
+`track_id` 为 NULL 表示"曲库没有这一首"（例如曲目被从曲库删除，`ON DELETE SET NULL`），此时条目没有标签可读，界面显示 `file_name` 快照。
 
-播放队列和播放列表一样不存标签。标签一律读 `tracks`，侧表只有路径。
+播放队列不存标签。标签一律读 `tracks`；`file_name` 是入队时写入的文件名快照，仅在 `track_id` 为 NULL 时兜底显示。
+
+core 队列状态接口约定：
+- `setQueueCurrent(entry_uid, position_ms, err)` 返回 `bool`（失败写 `err`）：`entry_uid` 为空等价于 `clearQueueCurrent`（内部直接走锁内辅助，不会重入死锁）；`position_ms < 0` 返回 `false` 且不改动原值。`position_ms` 写入 `play_queue_meta.position_ms`（列默认 `DEFAULT 0`），无 `current` 时 `getQueueCurrent` 返回 `uid=""` 且 `position_ms=0`。
+- `addToQueue`、`removeFromQueue`、`clearQueue` 同样返回 `int64_t`/`bool` 并支持 `err`；`getQueueItems` 把 `track_id IS NULL` 映射为 `track_id = -1`，同时带出 `PlayQueueItem.file_name` 快照供缺失兜底显示。
 
 `origin` 是支撑「插播歌曲用颜色区分」的字段——UI 不需要猜测某条是插播的，它直接读这个值。
 
@@ -351,7 +362,15 @@ CREATE TABLE play_queue_meta (
 | `context` | 系统自动续 | 双击专辑/列表第 3 首开始播，系统按原序补齐后面 | 留着；当前播放上下文换掉时整批撤掉 |
 | `shuffle` | 系统生成 | 同一上下文开了随机，顺序由洗牌算法生成 | 留着；播完一轮触发重洗 |
 
-`play_next` 插在当前播放行紧后面，不追加到末尾；`shuffle` 记的是"这一行的顺序来自洗牌结果"，关闭随机后那些行变回 `context`（或 `user`）。洗牌顺序直接存在队列行的 `position` 里，不需要额外的表。
+`play_next` 插在当前播放行紧后面，不追加到末尾；`shuffle` 记的是"这一行的顺序来自洗牌结果"，关闭随机后那些行变回 `context`（或 `user`）。洗牌顺序直接存在队列行的 `order_key` 里，不需要额外的表。
+
+core 队列中间插入/移动与 4 种 origin 接口（`LibraryStore`，均带默认参数 `std::string* err = nullptr`，失败写 `err`）：
+- `insertToQueue(track_id, origin, index, err)`：在指定下标 `index`（夹取到 `[0, n]`）插入，`origin` 校验 4 枚举，`track_id` 必须在 `tracks` 中存在，写 `file_name` 快照。稀疏 `order_key` 取前后中值，间隙 < 2 时同事务整队重排为 65536 步长；队列只改 `order_key`（无 `updated_at` 列）。
+- `moveQueueItem(uid, new_index, err)`：移动条目到 `new_index`（夹取到 `[0, n-1]`），只改 `order_key`；`current_uid` 按 `uid` 跟随不受影响。
+- `addToQueue` 对 `origin == 'play_next'` 不按队尾追加，而是插在当前项后的连续 `play_next` 段末尾（FIFO；无有效当前项时插在队首已有 `play_next` 段末尾）；其余 origin 尾插。
+- `addContextBatch(track_ids, err)`：换上下文。先校验全部 `track_id`，再在同一事务删除旧 `context`/`shuffle` 行（`user`/`play_next` 保留），将新批次以 `origin='context'` 插在当前项（及其后连续 `play_next` 段）之后；`track_ids` 为空则只清除旧批次；被删掉的 `current` 行会同步清掉 `current` 指针。`clearContextQueue` 只删除 `origin='context'` 的行。
+- `shuffleContextQueue`：将队列中 `origin IN ('context','shuffle')` 的行在原有槽位内随机打乱并把 `origin` 标为 `'shuffle'`（`user`/`play_next` 位置与标记不变）；`unshuffleQueue(restore_origin)` 把 `'shuffle'` 批量改回 `'context'` 或 `'user'`。
+- `advanceQueueCurrent`：前进到 `order_key` 下一项；当前项为 `play_next` 时物理删除（用完即弃），其它 origin 当前项保留在队列；有下一项则设 `current` 为该下一项 `uid` 且 `position_ms = 0`，无下一项则清除 `current`。
 
 
 ### 1.8 星级评分
@@ -378,8 +397,8 @@ CREATE INDEX idx_ratings_sync ON track_ratings(updated_at);
 CREATE TABLE play_history (
     uid        TEXT    NOT NULL UNIQUE,   -- 记录自身的 UUID，同步时可去重
 
-    -- 统计聚合键，写入时按当时的标签算好并冻结。NULL 则认为这个文件没有标题标签，统计时归入「Unknown」
-    work_key   TEXT,
+    -- 统计聚合键，写入时按当时的标签算好并冻结。
+    work_key   TEXT   NOT NULL,
 
     played_at  INTEGER NOT NULL,          -- 开始播放时间，Unix ms
     played_ms  INTEGER NOT NULL,          -- 实际播放时长（不是曲目时长）
@@ -398,13 +417,19 @@ CREATE TABLE play_history (
 
 );
 CREATE INDEX idx_history_time  ON play_history(played_at DESC);
-CREATE INDEX idx_history_work  ON play_history(work_key, played_at DESC) WHERE work_key IS NOT NULL;
+CREATE INDEX idx_history_work  ON play_history(work_key, played_at DESC);
 CREATE INDEX idx_history_sync  ON play_history(updated_at);
 ```
 
 两种统计口径都从这两列算：`播放次数 = count(*) WHERE counted = 1`，`总听歌时长 = sum(played_ms)`。
 
 > 计入播放次数的阈值默认为曲目时长的 50% 。
+>
+> core 写入接口：`bool LibraryStore::recordPlay(int64_t track_id, int64_t played_at_ms, int64_t played_ms, std::string* err = nullptr)`。
+> 调用方在每次开始播放一段时记下真实起播时刻 `played_at_ms` 传入：
+> `play_history.played_at` 与 `play_stats.last_played_at` 都写 `played_at_ms`（`updated_at` 写上报时刻 `nowMs()`），因此跨午夜播放按开始日期归档，与日历 `local_day(played_at)` 口径一致。
+> `played_at_ms <= 0`、`played_ms <= 0` 或 `track_id` 不存在时返回 `false` 并写 `err`（不写任何表）。
+> `tracks.work_key` 恒非空（未知作品已是 `"未知" + \x1f + fingerprint`）：未知作品照常写入历史与汇总（总收听时长、总次数、总曲数都算），但 `getTopPlayed` 排行按 `substr(stats_key, 1, 3) <> '未知' || char(31)` 排除它们。
 
 播放历史的两种视图：列表 + 日历，切换按钮在页面顶部：
 
@@ -424,6 +449,10 @@ ORDER BY d;
 ```
 
 时区分桶必须用自定义函数，不能用 `played_at + 固定偏移`。这段 SQL 依赖应用注册的 `local_day()`，直接丢进 `sqlite3` 命令行会报 `no such function`。
+
+`LibraryStore::open` 会在连接上自动注册 `local_day(ms)`（本地时区 `localtime_s`/`localtime_r` 转换，自动处理 DST，输出 `"YYYY-MM-DD"`）。core 封装了对应查询：
+- `queryPlayCalendar(from_ms, to_ms)`：即上面 SQL，`WHERE played_at >= ? AND played_at < ? GROUP BY local_day(played_at)`，返回 `{day, plays, total_played_ms}`（`plays` 为当天记录条数含未达阈值项）。
+- `listPlayHistoryByDay(day, limit = -1, offset = 0)`：把 `"YYYY-MM-DD"` 用本地时区 `mktime`（日历日 +1，正确处理 23h/25h DST 日）展开成 `[当天 00:00, 次日 00:00)` 毫秒区间，按 `played_at DESC` 返回当天明细。
 
 日历不预先分桶存表，直接查明细。时间维度依赖历史保留策略，这是有意的。碰撞不处理（`Intro`、`无题` 这类会撞，影响可接受）。
 
@@ -451,7 +480,7 @@ CREATE TABLE play_stats (
 
 播放历史和统计要写在同一个事务里。汇总写入后就冻结，即使清掉播放历史，更改汇总口径，汇总也不会缩水。
 
-| 用途 | Unknown 算不算 |
+| 用途 | “未知” 算不算 |
 | --- | --- |
 | 总收听时长、总听歌次数 | 算，它们是真实发生的时间 |
 | 总曲数 | 算，一首没名没姓的歌也是一首 |
@@ -463,7 +492,7 @@ CREATE TABLE play_stats (
 | --- | --- |
 | 总收听时长 | `SELECT SUM(total_played_ms) FROM v_stats` |
 | 总曲数 | `SELECT COUNT(*) FROM v_stats` |
-| 次数排行 | `SELECT stats_key, play_count AS n FROM v_stats ORDER BY n DESC LIMIT ?` |
+| 次数排行 | `SELECT stats_key, play_count AS n FROM v_stats WHERE substr(stats_key, 1, 3) <> '未知' || char(31) ORDER BY n DESC LIMIT ?` |
 
 「次数排行」做成一项列表，0 次的不进列表。
 
@@ -481,7 +510,7 @@ HAVING SUM(total_played_ms) > 0
 
 不用 FTS5 配 `trigram` 分词器：短于 3 字符的查询匹配不到任何东西，而中文歌名两字极多。`LIKE '%…%'` 在 20000 行曲库上是毫秒级。
 
-搜索输入时防抖约 200 ms。
+搜索输入时防抖约 200 ms。`searchTracks(keyword, limit, err)` 先对 `keyword` 做 ASCII 小写化，再把 `%`、`_` 和 `\` 分别转义为 `\%`、`\_`、`\\` 后包成 `'%' || keyword || '%'`，SQL 写 `LIKE ?1 ESCAPE '\'`——因此搜 `"100%"` 只匹配字面含 `"100%"` 的曲目，不会把 `"1000"` 也匹配出来。空 `keyword` 直接返回空结果；SQL 失败返回空 vector 并写 `err`。
 
 再引入 FTS5 的时机是曲库超过 10 万首、或单次查询超过 30 ms；届时用 `unicode61` + 中文二元组分词，不用 trigram。
 
@@ -500,7 +529,7 @@ HAVING SUM(total_played_ms) > 0
 
 多音字按第一读音固定。
 
-超出字典的汉字按原字符码位兜底？
+超出字典的汉字按原字符码位兜底
 
 ### 1.13 fingerprint 前剥标签
 
@@ -522,7 +551,7 @@ fingerprint = SHA-256( audio_len_bytes
 | MP3 / MP2 / AAC(ADTS) / APE / WavPack | ID3v2 在头、APEv2 与 ID3v1 在尾 | 去掉头尾标签后的整段 | 读 10 字节判魔数 |
 | FLAC | `VORBIS_COMMENT` / `PICTURE` 等 metadata block 链在音频帧之前 | 最后一个 metadata block 之后到 EOF | 顺序遍历 block 链（每个 4 字节头：1 bit last + 7 bit type + 24 bit 长度） |
 | MP4 / M4A | `moov.udta.meta.ilst`，`mdat` 可能在前也可能在后 | 顶层 box 里的 `mdat` 载荷（跳 8 或 16 字节 box 头） | 遍历顶层 box，`moov` 在前后都成立 |
-| OGG / Opus | Vorbis comment 在第二个 page 的 packet 里；Opus 在 `OpusTags` | 跳过头部 packet（Vorbis 3 个 / Opus 2 个）之后的音频 packet 区间 | 遍历 page 链 |
+| OGG / Opus | Vorbis comment 在第二个 page 的 packet 里；Opus 在 `OpusTags` | 跳过头部 packet（Vorbis 3 个 / Opus 2 个）之后的音频 packet 区间（流式摘要只保留首尾各 256 KiB 窗口，不整曲载入内存） | 遍历 page 链 |
 | 其余 17 种扩展名 | 不做解析 | 整文件头尾 | 零 |
 
 头部标签的剥法：读前 10 字节，`ID3` 魔数命中则标签长度 = 10 + syncsafe 长度（syncsafe：每字节只用低 7 位），若 flags 的第 4 位（`0x10`）置位则再加 10 字节 footer。
@@ -539,14 +568,12 @@ fingerprint = SHA-256( audio_len_bytes
 
 ```text
 fingerprint  一首歌 = 一个文件身份。换版本 = 换指纹 = 新曲目。
-             用途：文件去重、播放列表定位、评分、播放历史回指曲目
+             用途：文件去重、播放列表定位、播放历史回指曲目
 
-work_key     统计聚合键 = 归一化(艺术家) + 归一化(标题)
+work_key     统计聚合键 = 艺术家 + 标题
              换版本后 work_key 不变 → 统计接上
-             用途：播放次数、总收听时长
+             用途：评分、播放次数、总收听时长
 ```
-
-归一化规则：
 
 ```text
 work_key = artist_name + "\x1f" + title
@@ -555,8 +582,18 @@ artist_name = tracks.primary_artist_id 指向的 artists.name（主艺术家）
 title       = tracks.title
 ```
 
+注意区分「展示/入库用的兜底字段」和「work_key 判定用的原始标签是否缺失」：
+
+- 界面显示和 `tracks.title` / `primary_artist_id` 仍按兜底规则：`title` 缺标签填文件名去扩展名，`artist` 缺标签归到 `未知艺术家`；
+- 但只要**原始标签**里 title 或 artist 缺任意一个（代码用 `TrackMetadata.title_tag_missing` / `artist_tag_missing` 标记），就不能拿兜底值去拼 `work_key`（否则不同文件夹下同名 `01.mp3` 会撞成 `'未知艺术家\x1f01'` 同一 key）。此时统一用：
+
+```text
+work_key = "未知" + "\x1f" + tracks.fingerprint
+```
+
 用 `\x1f`（单元分隔符，ASCII 不可打印）分隔，不用空格，避免两段拼接后撞在一起。
 
+title和artist_name缺任意一个，work_key = 未知 + "\x1f" + tracks.fingerprint
 
 ## 1.15 智能播放列表：用 JSON 语法树 + 白名单编译
 
@@ -620,16 +657,38 @@ title       = tracks.title
 before_days  → col IS NOT NULL AND col <  ?
 within_days  → col IS NOT NULL AND col >= ?
 ```
+core 编译器接口（`core/library/smart_playlist.h`）：
+- `bool compileSmartQuery(smartQueryJson, out, err)`：自带严格 JSON 解析器（拒绝重复键、孤立代理项、未转义控制符、前导零、尾随垃圾；纯 JSON 嵌套上限 64 层），产出 `CompiledSmartQuery{whereSql, params, needsStatsJoin, needsRatingJoin}`。
+- 根节点与逻辑节点允许额外携带 `"version": 1`（缺省视为 1；非整数 1 拒绝）；**任何节点出现不认识的键一律整体拒绝**（不静默忽略）。根必须是 `all`/`any`/`not` 之一；`all`/`any` 数组非空；叶子必须且只能有 `{field, op, value}` 三键。条件嵌套深度从根逻辑节点算第 1 层，超过 8 层拒绝；叶子总数超过 64 个拒绝。
+- 字段映射：`title`/`artist`/`album` 分别走 `t.title_search`/`t.artist_search`/`t.album_search`（比较值也做 ASCII 小写，`contains`/`starts` 对 `%`/`_`/`\` 转义后 `LIKE ? ESCAPE ''`）；`genre` 用 `EXISTS(track_genres JOIN genres)` 半连接按 `g.normalized_name` 匹配（多流派不产生重复曲目行）；`codec` 按小写比较 `t.codec`；`is_missing` 用 `t.has_local_file = ?`（`value=true` 绑定 0，即库里但本机无文件）。
+- 时间字段 `within_days`/`before_days` 的 `value` 是**距今天数（非负整数）**，编译时换算成毫秒时间戳参数（`now - days*86400000`），SQL 严格按上文 `IS NOT NULL AND col >= ?` / `col < ?`；`last_played` 的 `never` 编译为 `s.last_played_at IS NULL`（`value` 不绑定参数）。
+- 派生统计字段 `play_count`/`total_played_ms`/`last_played` 置 `needsStatsJoin=true`（执行器加 `LEFT JOIN v_stats s ON s.stats_key = t.work_key`，前两者表达式用 `COALESCE(s.play_count, 0)` / `COALESCE(s.total_played_ms, 0)`，从未播放按 0 匹配）；`rating` 置 `needsRatingJoin=true`（`LEFT JOIN track_ratings tr ON tr.work_key = t.work_key`，用 `COALESCE(tr.rating, 0)` 对应 0=未评分）。
+
+core 集成接口与 `v_stats`（`LibraryStore`）：
+- `createSmartPlaylist(name, smart_query_json, description = "", err)`：先编译校验再入库（`kind='smart'`），非法条件返回 -1 且不产生列表行。
+- `setSmartPlaylistQuery(playlist_id, smart_query_json, err)`：编译通过才更新 `smart_query` 并置 `kind='smart'`、刷新 `updated_at` 与 `updated_by='local'`；编译失败或列表不存在/已删除保留原值并写 `err`。
+- `querySmartTracks(smart_query_json, limit = -1, offset = 0, err)`（直接按 JSON 预览）与 `querySmartPlaylist(playlist_id, limit = -1, offset = 0, err)`（读已存列表；非 `kind='smart'` 或已软删报错）：按需 `LEFT JOIN v_stats s ON s.stats_key = t.work_key` / `LEFT JOIN track_ratings tr ON tr.work_key = t.work_key`，所有参数用 prepared statement 绑定，结果按 `t.title_sort, t.id` 排序；`limit < 0` 不分页，`limit >= 0` 用 `LIMIT ? OFFSET ?` 分页。查询结果不做强制 `has_local_file = 1` 过滤（交给 `is_missing` 条件控制）。
+- `v_stats` 视图第 4 列 `MAX(s.last_played_at) AS last_played_at`（前三列 `stats_key`/`play_count`/`total_played_ms` 顺序不变，排行榜和汇总不受影响）已直接并入唯一建库脚本。**注**：草案 §2.2 的 `stats_hidden` 过滤暂未加入（`stats_hidden` 目前只在同步草案里被引用，文档尚无它的正式建表 DDL，待表结构定稿后再补 `LEFT JOIN stats_hidden` 过滤）。
+
 
 ### 1.16 编辑曲目标签
 
 编辑的是音乐源文件，不是表中的数据，操作顺序是**读源文件标签 → 写源文件标签 → 更新库**。
 
-不重算指纹。
+写入后重算一次真实 `fingerprint`（`computeFingerprint`）：剥标签容器（MP3/FLAC/MP4/M4A/OGG/Opus/WAV/AIFF 等）改标签不动音频载荷，指纹不变；未剥标签退化整文件哈希的容器（如 WMA/ASF）改标签后字节变化会导致指纹变化。若重算指纹与库内另一曲目冲突，整事务回滚并从备份恢复原文件。
 
-要跟着更新的有 `tracks.file_size` / `file_mtime` 与 `track_files.fp_size` / `fp_mtime` / `fp_verified_at` / `work_key`。
+要跟着更新的有 `track_files.file_size` / `track_files.file_mtime` 与 `track_files.fp_size` / `track_files.fp_mtime` / `track_files.fp_verified_at` / `tracks.work_key`（以及指纹变化时的 `tracks.fingerprint`）。播放队列只存 `track_id` 与文件名快照，`track_id` 不变故无需更新；播放列表条目的显示字段来自 `JOIN tracks` 实时读取，也不刷 `playlist_items.updated_at`。
 
 写失败（文件只读、被占用、磁盘满等等）必须报错并保留源文件不动——宁可不改，也不能写坏文件。
+
+core 接口（`LibraryStore`）：
+- `editTrackTags(track_file_id, fields, err)` 与 `editTrackTagsByPath(file_path, fields, err)`：参数 `fields` 为 `TagEditFields`（`std::optional` 字段，未填的不动；空串/空 vector/`<=0` 表示清除对应标签；只改 `artists` 或 `featured_artists` 一侧时另一侧保留原标签）。
+- 实现在同目录临时副本上用 TagLib 写标签并回读校验，成功后备份原文件并原子替换源文件；随后在单个事务里完成以下同步（数据库同步任何一步失败都回滚事务并从备份恢复原文件）：
+  1. `tracks`（`title`/`album_id`/`primary_artist_id`/`track_no`/`disc_no`/`year`/`genre`、排序与搜索键、`work_key`），若重算指纹变化则原地更新 `tracks.fingerprint`（`track_id` 不变；若该新指纹已被另一 `track_id` 占用则报错回滚并恢复原文件）。
+  2. `track_artists` 四种 role（`main`/`featured`/`composer`/`remixer`）与 `track_genres`。
+  3. `track_files` 的 `file_size`/`file_mtime`/`fp_size`/`fp_mtime`/`fp_verified_at`（`present` 置 1）。
+  4. 若 `tracks.fingerprint` 变化：同事务把 `playlist_items.ref_fingerprint` 更新为新指纹，但**不修改** `playlist_items.updated_at` 与 `playlists.updated_at`（跨设备列表条目顺序/同步时间戳不被一次本地标签修正搅动）。播放列表和播放队列条目本身均无需插入、删除或改 `track_id`。
+  5. 若 `tracks.work_key` 变化，且旧 `work_key` 已不被库内其他曲目占用：同事务把 `track_ratings` 与 `play_stats` 从旧 `work_key` 迁移到新 `work_key`（`track_ratings` 目标 key 已有评分时保留 `updated_at` 较新者；`play_stats` 按 `(stats_key, device_id)` 合并 `play_count`/`total_played_ms` 相加、`last_played_at` 取大者；迁移行 `updated_at` 刷为当前时间以便同步）。`play_history` 作为已发生的历史快照保留原 `work_key` 不动。
 
 
 ### 1.17 曲库扫描
@@ -653,32 +712,39 @@ CREATE TABLE IF NOT EXISTS library_folders (
    对每个根递归枚举，遇到 checked = 0 的显式取消节点就跳过整棵子树
    —— 只读元数据，不打开文件内容
 ↓
-2. 一次性把所有 track_files.present 置 0
+2. 【不再】在扫描开头把 track_files.present 置 0（避免中断时把未扫到的旧文件误标为缺失）
 ↓
-3. 对每个枚举到的文件：
-    a. 路径已在库中？ → 比对 track_files 中的 size 和 mtime，都相同则直接通过；步骤 a 没通过则进入下一步 b
-    b. 按剥标签指纹查 tracks：
-            匹配到 → 挂到该曲目（这是同一首歌的另一份拷贝）
-            没匹配到 → 新建 tracks 行，再插入 track_files 行
+3. 对每个枚举到的文件（每文件入库前才轮询 cancel）：
+    a. 路径已在库中？ → 比对 track_files 中的 size 和 mtime，都相同且指纹验证时间可信则 markFilePresent 直接通过
+    b. 前置 stat → 算指纹 → 后置 stat 确认枚举后文件未被修改
+    c. 按剥标签指纹查 tracks：
+            匹配到 → 挂到该曲目（markFilePresent / reassignTrackFile / insertTrackFile）
+            没匹配到 → 新建 tracks + track_artists + track_genres + track_files
     ↓
-    if(track_files.present = 1) {tracks.has_local_file = 1;} elseif{tracks.has_local_file = 0}
+    【单文件事务】：每个文件的多表写入包裹在一个事务（beginTransaction / commitTransaction / 失败 rollbackTransaction）
+                  中执行，任何一步 SQL 失败整文件回滚、stats.failed++（并保留首个 DB 错误到 err），不留下孤儿 tracks。
+                  已提交的文件立即生效，取消/崩溃不丢已完成进度（也不保存断点）。
+    ↓
+    tracks.has_local_file 与 track_files.present 在同一事务内增量同步（只更新受影响的 track_id，不全表重算）。
 ↓
-4. 对还没算过指纹/标签的新文件，在后台逐步补齐（可随时中断）
+4. 仅当扫描【完整且未取消】结束时调用 settleAbsentFiles(enumeratedPaths)，
+   把不在本次枚举清单里的旧 track_files.present 置 0，并同步重算这些受影响 track_id 的 has_local_file；
+   若扫描中途取消（stats.cancelled=true），跳过本步，未扫到的旧行保持原 present 不变。
 ```
 
-步骤 1 和步骤 3 必须分开，这个分界也是 API 的分界。 步骤 1 只有 `stat`，3 秒就跑完，能给准确的"发现 N 个文件"进度；步骤 3 要读文件内容，慢得多。`LibraryScanner` 因此是三段：
+步骤 1 和步骤 3 必须分开（步骤 1 只有 `stat`，步骤 3 读文件内容慢得多），但**对外只暴露 `LibraryScanner::scanLibrary` 一个完整扫描入口**；`enumerate` / `ingest` 只在 `scanner.cpp` 内部使用（匿名命名空间），旧的 `scanDirectory` 与自由函数 `scanLibrary`/`enumerateFiles`/`ingestFiles` 均已删除——单独扫一个目录再重置全库 `present` 会把其它目录误标缺席。
 
-| 接口 | 做的事 | 谁调 |
+| 接口 | 签名与行为 | 可见性 |
 | --- | --- | --- |
-| `scan(cancel, progress, out)` | 步骤 1–4 全跑 | Windows 与 Android 的默认路径 |
-| `enumerate(cancel, progress, out_files, result)` | 只有步骤 1，`out_files` 是 `std::vector<ScannedFile>` | 想自己掌握枚举时 |
-| `ingest(files, cancel, progress, out)` | 步骤 2–4，吃一份 `ScannedFile` 列表 | 枚举已在别处完成时 |
+| `scanLibrary` | `static ScanStats scanLibrary(LibraryStore& store, const ScanCancelCallback& cancel = {}, const ScanProgressCallback& progress = {}, std::string* err = nullptr)` | **对外公开，唯一入口** |
+| `enumerateFiles` / `ingestFiles` | 内部枚举（`stat`）与入库函数 | 仅 `scanner.cpp` 内部 |
 
-`ScannedFile` 只有五个字段：`path`、`folder`、`name`、`size`、`mtime_ms`。`scan()` 就是 `enumerate()` + `ingest()` 的串联，`core/tests/library_scanner_test.cpp` 的 `test_scan_equals_enumerate_then_ingest` 钉住两条路径结果一致且第二次 `scan()` 零变化。
+- `ScanCancelCallback` 为 `std::function<bool()>`，返回 `true` 请求取消：枚举阶段在每个目录项前检查、入库阶段在每个文件前检查；所有回调都不持有 `LibraryStore` 锁。
+- `ScanProgressCallback` 为 `std::function<void(const ScanProgress&)>`；`ScanProgress { int stage; int processed; int total; std::string current_path; }`，`stage=1` 枚举（`processed`/`total` 为当前已发现数）、`stage=2` 入库（`total` 为待入库文件总数）；阶段开始/结束必发，中间约每 200ms 节流一次。
+- `ScanStats` 增加 `bool cancelled`。取消后已入库的文件保留（单文件事务已提交），不保存断点进度；**只有完整未取消跑完才结算缺席**（调用 `settleAbsentFiles` 把不在本次枚举清单内的 `track_files` 置 `present=0` 并同步受影响 `tracks.has_local_file`），中断绝不把没扫到的旧文件误标为缺失。`has_local_file` 是 `track_files.present` 的派生冗余：所有 `track_files` 写入口（`insertTrackFile`/`markFilePresent`/`reassignTrackFile`/`markAllFilesAbsent`/`settleAbsentFiles`）都在各自同一事务内只更新受影响 `track_id` 的 `has_local_file`（`markFilePresent`/`reassignTrackFile` 的 track_id 读取也在该事务内完成）；`recalcAllHasLocalFile` 仅保留作全量对账自检。
+- `ScannedFile` 只有五个字段：`path`、`folder`、`name`、`size`、`mtime_ms`。
 
-步骤 3c 的指纹计算，只在"新文件"或"内容变了"时才发生。
-
-扫描进度可中断：扫描在工作线程跑，播放不等待它；中途终止时已写入的行保留，下次从"还没算指纹的那些"继续。
+扫描进度可中断：扫描在工作线程跑，播放不等待它。
 
 ### 1.18 需要双向同步的冗余字段的汇总：
 - `artists.sort_name` ↔ `tracks.artist_sort`
@@ -711,7 +777,32 @@ CREATE TABLE IF NOT EXISTS library_folders (
 | --- | --- | --- | --- | --- |
 | `lyrics.external_lrc` | bool | `false` | `shared` | 标题「从 .lrc 中获取歌词」，副标题「总是优先获取内嵌歌词」 |
 
-编码按五级顺序探测：BOM → UTF-8 严格校验 → GB18030 → Shift-JIS → Latin-1 兜底。
+编码识别只作用于**外部 `.lrc` 文件的字节流**；内嵌歌词（ID3v2 `USLT`/`SYLT`、FLAC `LYRICS`/`UNSYNCEDLYRICS`、MP4 `©lyr` 等）由 TagLib 按容器声明直接解码成 Unicode 字符串，不再做字节编码探测。
+
+外部 `.lrc` 编码识别分两阶段（不用固定先后顺序盲试 GB18030/Shift-JIS，避免日文或西文被 GB18030 静默误吃）：
+
+```text
+阶段一：确定解码（命中即停）
+1. 显式 BOM      UTF-8 BOM（EF BB BF）/ UTF-16 LE BOM（FF FE）/ UTF-16 BE BOM（FE FF），按对应编码解码
+2. UTF-8 严格    utf8proc_map(..., UTF8PROC_STRICT) 校验通过即按 UTF-8（纯 ASCII 天然在此通过）
+
+阶段二：无 BOM 且非合法 UTF-8 时，候选解码 + 打分
+同时用严格模式试解 GB18030、Shift-JIS（CP932）、CP1252、Latin-1（解码报错或产生 U+FFFD 的候选直接淘汰），
+对解码成功的候选文本打分：
+- LRC 结构分（权重最高）：行首 `[mm:ss.xx]` / `[ti:]` / `[ar:]` 等标签完整匹配比例
+  （GBK/SJIS 尾字节含 0x5B '['，错误编码会吞掉下一行时间戳的 '[' 导致标签残缺）
+- 假名奖励：平假名（U+3040–U+309F）/ 片假名（U+30A0–U+30FF）占比高 → 加分给 Shift-JIS
+- 乱码/控制符惩罚：C1 控制字符（U+0080–U+009F，Latin-1 会把 CP1252 的弯引号/省略号解成控制符）、
+  连续生僻汉字或西文单词被双字节吞字（如 CP1252 的 `élan` 被 GBK 解成单个汉字+`an`）→ 扣分
+- 平分兜底顺序：GB18030 → Shift-JIS → CP1252 → Latin-1
+```
+
+底层字符集转换用系统接口封装 `decodeBytes(bytes, charset)`（Windows `MultiByteToWideChar`：代码页 54936 / 932 / 1252；Android NDK 内置 `iconv`），上层打分逻辑纯 Unicode 两端共用。解码完成后统一把 `\r\n` / `\r` 换成 `\n`。
+
+core 接口（`core/library/lyrics.h`，不建表、不入库）：
+- `decodeLrcBytes(bytes, outUtf8, detectedCharset)`：实现上述两阶段识别（注：内置 utf8proc 2.12 已移除 `UTF8PROC_STRICT` 宏，2.x 默认严格拒绝非法 UTF-8，调用 `utf8proc_map(..., 0)` 校验）。Latin-1 逐字节直映射避免 Windows 代码页标志差异；CP932 用 `MB_ERR_INVALID_CHARS` 严格解码。
+- `parseLrcCues(utf8Lrc)`：解析 `[mm:ss]` / `[mm:ss.xx]` / `[mm:ss.xxx]` 时间标签，应用 `[offset:ms]` 并按 `time_ms` 稳定升序返回 `std::vector<LrcCue>`。
+- `readLyrics(audioFilePathUtf8, externalLrcEnabled, out, err)`：`lyrics.external_lrc` 开关以参数 `externalLrcEnabled`（默认 `false`）传入（`settings` 表尚在草案区，未建表）。`out.source` 为 `None`/`Embedded`/`ExternalLrc`，`source == None` 时 `text` 为空串，界面显示 `kNoLyricsPlaceholder`（`"暂无歌词"`）。
 
 
 ---
@@ -880,7 +971,7 @@ musicplayer3/
 | `playlist_items` | `uid` |
 | `settings` | `key` |
 | `play_history` | `uid` |
-| `track_ratings` | `fingerprint` |
+| `track_ratings` | `work_key` |
 | `play_stats` | `(stats_key, device_id)` |
 | `stats_hidden` | `stats_key` |
 
@@ -1019,7 +1110,7 @@ Toast 和浮窗都会消失，但用户需要一个随时能查的地方——**
 
 ### 字段级同步语义：`rating`
 
-星级评分存在独立的 `track_ratings` 表里（§2.14），键是 `fingerprint`。规则是**新覆盖旧**（last-write-wins），包括**清除评分**：
+星级评分存在独立的 `track_ratings` 表里（§2.14），键是 `work_key`。规则是**新覆盖旧**（last-write-wins），包括**清除评分**：
 
 | 操作 | 结果 |
 | --- | --- |
@@ -1031,7 +1122,7 @@ Toast 和浮窗都会消失，但用户需要一个随时能查的地方——**
 
 **用 0 表示未评分，不用 `NULL`**，见 [Why §3.45](Why.md#345-评分用-0-而不是-null-表示未评分)：行不存在是"这台设备从没评过"，`rating = 0` 是"用户明确取消了评分"，必须传播。
 
-**换版本会丢评分**：评分挂在 `fingerprint` 上，这是有意的设计。
+**换版本不丢评分**：评分挂在 `work_key`（艺术家+标题）上，同一作品换文件/换码率编码评分仍在；改标题或主艺术家导致 `work_key` 变化时由 `editTrackTags` 同事务迁移评分（见 §1.16）。
 
 ### 墓碑回收
 
@@ -1051,14 +1142,13 @@ Toast 和浮窗都会消失，但用户需要一个随时能查的地方——**
 | `track_files` | 曲目的本地文件 | 否 | 设备本地；一首曲目可对应多个文件 |
 | `library_folders` | 音乐文件夹的勾选状态 | 否 | 设备本地；只存显式设置过的节点，生效状态按最长前缀匹配算（§2.8.1.1） |
 | `track_artists` | 曲目-艺术家关系 | 否 | 随曲目，本机派生 |
-| `track_ratings` | 星级评分 | 是 | 稳定键 `fingerprint`；曲库不同步但它必须同步 |
+| `track_ratings` | 星级评分 | 是 | 稳定键 `work_key`；曲库不同步但它必须同步 |
 | `playlists` | 播放列表 | 是 | 稳定键 `uid` |
 | `playlist_items` | 列表条目 | 是 | 逐条同步；`order_key` 稀疏排序；条目墓碑；只登记 `track_id` 不存标签 |
 | `playlist_item_sources` | 条目的本机路径 | 否 | 设备私有侧表；不进合并、不参与墓碑 |
 | `settings` | 设置 | 按 `scope` | `device` 的不走同步 |
 | `play_queue` | 播放队列 | 否 | 设备本地；只登记 `track_id` 不存标签 |
-| `play_queue_sources` | 队列条目的本机路径 | 否 | 设备私有侧表；按条目 `uid` 关联 |
-| `play_queue_meta` | 队列的标量状态 | 否 | 目前只有 `current_uid` |
+| `play_queue_meta` | 队列的标量状态 | 否 | `key/value`（目前只有 `key='current'`）及 `position_ms` |
 | `play_history` | 播放历史 | 是 | 按 `uid` 去重；统计用快照兜底 |
 | `play_stats` | 统计 | 是 | 主键 `(stats_key, device_id)`，两端永不撞行 |
 | `stats_hidden` | 手动删除的汇总条目 | 是 | 键 `stats_key`；先于 `play_stats` 合并 |
@@ -1124,7 +1214,7 @@ Toast 和浮窗都会消失，但用户需要一个随时能查的地方——**
 
 **`playlist_items` 是逐条同步的实体**，不是"关系表，随列表整体替换"——整体替换做不了按条目删除的传播，也无法只拒绝同步进来的某一首歌。
 
-**`order_key` 用稀疏整数（间隔 1024）**，见 [Why §3.9](Why.md#39-稀疏-order_key)。**重排不得更新 `updated_at`。**
+**`order_key` 用稀疏整数（初始间隔 65536，插入取前后中值，间隙 < 2 时整表重排为 65536, 131072…，与 §1.5/§1.7 一致）。**播放列表插入/移动/重排在同一事务里同步更新受影响条目的 `updated_at` 和 `updated_by = 'local'` 及父 `playlists.updated_at`（队列 `play_queue` 无 `updated_at` 列，只改 `order_key`）。
 
 **规则二：所有时间戳都是 Unix 毫秒（`INTEGER`）。**
 不用 SQLite 的 `DATETIME` 文本，不用 ISO 8601 字符串。
@@ -1186,14 +1276,14 @@ HAVING SUM(total_played_ms) > 0
 
 ### 2.3 关联逻辑
 
-曲目与统计数据通过 `stats_key` 对齐，覆盖有 / 无 `work_key` 两种场景：
+曲目与统计数据通过 `stats_key` 对齐（`tracks.work_key` 恒非空，未知作品编码为 `未知\x1f`+指纹）：
 
 ```
-关联条件：v_stats.stats_key = COALESCE(tracks.work_key, tracks.fingerprint)
+关联条件：v_stats.stats_key = tracks.work_key
 ```
 
-- 有 `work_key` 的曲目：按作品聚合，跨版本、跨设备统计合并；
-- 无 `work_key` 的曲目：按指纹聚合，保证未识别曲目也能正确统计。
+- 正常标签曲目：`work_key` 为 `artist`+`\x1f`+`title`，按作品聚合，跨版本、跨设备统计合并；
+- 缺标签曲目：`work_key` 为 `未知`+`\x1f`+`fingerprint`，按文件指纹聚合，不同未知文件不会合并。
 
 ### 2.4 编译后 SQL 示例
 
@@ -1203,7 +1293,7 @@ HAVING SUM(total_played_ms) > 0
 SELECT t.id, t.title, t.title_sort, t.duration_ms
 FROM tracks t
 LEFT JOIN v_stats s 
-  ON s.stats_key = COALESCE(t.work_key, t.fingerprint)
+  ON s.stats_key = t.work_key
 WHERE 1=1
   -- 流派条件：用 EXISTS 半连接，避免多流派导致重复行
   AND EXISTS (

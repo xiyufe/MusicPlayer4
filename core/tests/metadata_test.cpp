@@ -1,3 +1,8 @@
+#include <chrono>
+#include <mpeg/mpegfile.h>
+#include <tpropertymap.h>
+#include <taglib/tag.h>
+#include <taglib/tstring.h>
 #include <doctest.h>
 
 #include "library/metadata.h"
@@ -85,6 +90,8 @@ TEST_CASE("readMetadata: tagged FLAC fills fields") {
 
     TrackMetadata m;
     REQUIRE(readMetadata(p, m));
+    CHECK_FALSE(m.title_tag_missing);
+    CHECK_FALSE(m.artist_tag_missing);
 
     CHECK(m.title  == "Test Title");
     REQUIRE(m.artists.size() == 1);
@@ -153,4 +160,49 @@ TEST_CASE("readMetadata: OGG container codec detection") {
         REQUIRE(readMetadata(opusPath, m));
         CHECK(m.codec == "opus");
     }
+}
+
+TEST_CASE("readMetadata: feat. segment marks featured, COMPOSER and REMIXER are separated") {
+    std::string src = dataPath("tagged.mp3");
+    if (src.empty() || !fs::exists(src)) { MESSAGE("skip: tagged.mp3 missing"); return; }
+    auto tmpDir = fs::temp_directory_path() / ("meta_roles_" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(tmpDir);
+    auto toFs = [](const std::string& u8s) {
+        return fs::path(std::u8string(reinterpret_cast<const char8_t*>(u8s.data()), u8s.size()));
+    };
+    fs::path tmpSrc = toFs(src);
+    fs::path tmp = tmpDir / "roles.mp3";
+    fs::copy_file(tmpSrc, tmp, fs::copy_options::overwrite_existing);
+    auto u8 = tmp.generic_u8string();
+    std::string p8(u8.begin(), u8.end());
+    {
+        TagLib::MPEG::File mf(TagLib::FileName(p8.c_str()));
+        REQUIRE(mf.isValid());
+        TagLib::PropertyMap pm;
+        pm["ARTIST"] = TagLib::StringList("Lead A feat. Guest B");
+        pm["COMPOSER"] = TagLib::StringList("Comp C; Comp D");
+        pm["REMIXER"] = TagLib::StringList("Remix E");
+        mf.setProperties(pm);
+        REQUIRE(mf.save());
+    }
+
+    TrackMetadata m;
+    REQUIRE(readMetadata(p8, m));
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    REQUIRE(m.artists.size() == 2);
+    CHECK(m.artists[0] == "Lead A");
+    CHECK(m.artists[1] == "Guest B");
+    REQUIRE(m.artist_is_featured.size() == 2);
+    CHECK(m.artist_is_featured[0] == false);
+    CHECK(m.artist_is_featured[1] == true);
+
+    REQUIRE(m.composers.size() == 2);
+    CHECK(m.composers[0] == "Comp C");
+    CHECK(m.composers[1] == "Comp D");
+    REQUIRE(m.remixers.size() == 1);
+    CHECK(m.remixers[0] == "Remix E");
+    CHECK_FALSE(m.artist_tag_missing);
 }

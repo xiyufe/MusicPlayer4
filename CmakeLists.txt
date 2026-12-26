@@ -14,6 +14,14 @@ set(FFMPEG_BIN "${FFMPEG_ROOT}/win64/bin")
 add_library(sqlite3 STATIC
     third_party/sqlite3/sqlite3.c
 )
+
+add_library(utf8proc STATIC
+    third_party/utf8proc/utf8proc.c
+)
+target_include_directories(utf8proc PUBLIC
+    ${CMAKE_SOURCE_DIR}/third_party/utf8proc
+)
+target_compile_definitions(utf8proc PUBLIC UTF8PROC_STATIC)
 target_include_directories(sqlite3 PUBLIC third_party/sqlite3)
 target_compile_definitions(sqlite3 PRIVATE
     SQLITE_THREADSAFE=1        # 多线程安全（配合 FULLMUTEX）
@@ -43,6 +51,8 @@ target_include_directories(tag PUBLIC
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib>
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib/taglib>
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib/taglib/toolkit>
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib/taglib/mpeg>
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/taglib/taglib/mpeg/id3v2>
 )
 
 # 核心播放库独立成静态目标，便于 MusicPlayer3 与播放测试共用同一份 core.cpp
@@ -77,6 +87,7 @@ endif()
 
 add_executable(MusicPlayer3
     core/library/library_store.cpp
+    core/library/path_utils.cpp
     core/library/schema.cpp
     core/library/metadata.cpp
     core/library/fingerprint.cpp
@@ -86,6 +97,9 @@ add_executable(MusicPlayer3
     core/library/query.cpp
     core/library/playlist.cpp
     core/library/playqueue.cpp
+    core/library/tag_edit.cpp
+    core/library/lyrics.cpp
+    core/library/smart_playlist.cpp
     apps/windows/main.cpp
     core/library/stats.cpp
     core/library/container.cpp
@@ -104,6 +118,7 @@ target_link_libraries(MusicPlayer3 PRIVATE
     player_core
     tag
     sqlite3
+    utf8proc
 )
 
 add_custom_command(TARGET MusicPlayer3 POST_BUILD
@@ -147,6 +162,9 @@ add_executable(library_store_test
     core/tests/test_main.cpp
     core/tests/library_store_test.cpp
     core/library/library_store.cpp
+    core/library/path_utils.cpp
+    core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
     core/library/schema.cpp
 )
 target_include_directories(library_store_test PRIVATE
@@ -208,6 +226,7 @@ add_executable(scanner_test
     core/tests/scanner_test.cpp
     core/library/scanner.cpp
     core/library/library_store.cpp
+    core/library/path_utils.cpp
     core/library/schema.cpp
     core/library/metadata.cpp
     core/library/fingerprint.cpp
@@ -215,6 +234,7 @@ add_executable(scanner_test
     core/library/pinyin_table.cpp
     core/library/query.cpp
     core/library/container.cpp
+    core/library/smart_playlist.cpp
 )
 target_include_directories(scanner_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -228,6 +248,93 @@ target_link_libraries(scanner_test PRIVATE
 )
 add_test(NAME scanner_test COMMAND scanner_test)
 
+
+# ---- tag_edit 测试 ----
+add_executable(tag_edit_test
+    core/tests/test_main.cpp
+    core/tests/tag_edit_test.cpp
+    core/library/tag_edit.cpp
+    core/library/playqueue.cpp
+    core/library/playlist.cpp
+    core/library/stats.cpp
+    core/library/scanner.cpp
+    core/library/library_store.cpp
+    core/library/path_utils.cpp
+    core/library/schema.cpp
+    core/library/metadata.cpp
+    core/library/fingerprint.cpp
+    core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
+    core/library/query.cpp
+    core/library/container.cpp
+    core/library/smart_playlist.cpp
+)
+target_include_directories(tag_edit_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/core/library
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(tag_edit_test PRIVATE
+    sqlite3
+    tag
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+add_test(NAME tag_edit_test COMMAND tag_edit_test)
+
+
+# ---- lyrics 测试 ----
+add_executable(lyrics_test
+    core/tests/test_main.cpp
+    core/tests/lyrics_test.cpp
+    core/library/lyrics.cpp
+    core/library/metadata.cpp
+    core/library/path_utils.cpp
+)
+target_include_directories(lyrics_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/core/library
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(lyrics_test PRIVATE
+    tag
+    utf8proc
+)
+add_test(NAME lyrics_test COMMAND lyrics_test)
+
+
+# ---- smart_playlist 编译器测试 ----
+add_executable(smart_playlist_test
+    core/tests/test_main.cpp
+    core/tests/smart_playlist_test.cpp
+    core/library/smart_playlist.cpp
+    core/library/stats.cpp
+    core/library/playqueue.cpp
+    core/library/playlist.cpp
+    core/library/query.cpp
+    core/library/scanner.cpp
+    core/library/library_store.cpp
+    core/library/path_utils.cpp
+    core/library/schema.cpp
+    core/library/metadata.cpp
+    core/library/fingerprint.cpp
+    core/library/sort_key.cpp
+    core/library/pinyin_table.cpp
+    core/library/container.cpp
+)
+target_include_directories(smart_playlist_test PRIVATE
+    ${FFMPEG_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/core/library
+    ${CMAKE_SOURCE_DIR}/third_party/doctest
+)
+target_link_libraries(smart_playlist_test PRIVATE
+    sqlite3
+    tag
+    "${FFMPEG_LIB}/libavutil.dll.a"
+)
+add_test(NAME smart_playlist_test COMMAND smart_playlist_test)
+
 # ---- query 测试 ----
 add_executable(query_test
     core/tests/test_main.cpp
@@ -235,12 +342,14 @@ add_executable(query_test
     core/library/query.cpp
     core/library/scanner.cpp
     core/library/library_store.cpp
+    core/library/path_utils.cpp
     core/library/schema.cpp
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
     core/library/pinyin_table.cpp
     core/library/container.cpp
+    core/library/smart_playlist.cpp
 )
 target_include_directories(query_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -262,12 +371,14 @@ add_executable(playlist_test
     core/library/query.cpp
     core/library/scanner.cpp
     core/library/library_store.cpp
+    core/library/path_utils.cpp
     core/library/schema.cpp
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
     core/library/pinyin_table.cpp
     core/library/container.cpp
+    core/library/smart_playlist.cpp
 )
 target_include_directories(playlist_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -290,12 +401,14 @@ add_executable(playqueue_test
     core/library/query.cpp
     core/library/scanner.cpp
     core/library/library_store.cpp
+    core/library/path_utils.cpp
     core/library/schema.cpp
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
     core/library/pinyin_table.cpp
     core/library/container.cpp
+    core/library/smart_playlist.cpp
 )
 target_include_directories(playqueue_test PRIVATE
     ${FFMPEG_INCLUDE}
@@ -319,12 +432,14 @@ add_executable(stats_test
     core/library/query.cpp
     core/library/scanner.cpp
     core/library/library_store.cpp
+    core/library/path_utils.cpp
     core/library/schema.cpp
     core/library/metadata.cpp
     core/library/fingerprint.cpp
     core/library/sort_key.cpp
     core/library/pinyin_table.cpp
     core/library/container.cpp
+    core/library/smart_playlist.cpp
 )
 target_include_directories(stats_test PRIVATE
     ${FFMPEG_INCLUDE}

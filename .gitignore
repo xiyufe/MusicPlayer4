@@ -16,7 +16,7 @@ AnRain安林 - 星之诗.mp3
 
 third_party/rust-toolchain/
 third_party/src/
-third_party/utf8proc/
+
 
 
 # ---- Vendored prebuilt FFmpeg (audio-only build) ----

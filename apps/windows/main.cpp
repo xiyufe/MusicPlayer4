@@ -1,6 +1,7 @@
 #include "core.h"
 #include "library_store.h"
 #include "scanner.h"
+#include "library/path_utils.h"
 
 #include <filesystem>
 #include <chrono>
@@ -128,6 +129,12 @@ void playFinishedCallback(const core::PlaybackFinishedInfo* /*info*/, void* user
     static_cast<std::atomic<bool>*>(userData)->store(true, std::memory_order_release);
 }
 
+int64_t wallNowMs() {
+    return static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
 int runPlay(const std::string& path) {
     std::atomic<bool> finished{false};
     auto rc = core::playFileAsync(path.c_str(), &playFinishedCallback, &finished);
@@ -191,8 +198,14 @@ int runScan(const std::string& dbPath, const std::string& dir) {
     core::library::LibraryStore store;
     if (!openStore(store, dbPath)) return 2;
 
-    std::printf("扫描：%s\n", dir.c_str());
-    auto stats = core::library::scanDirectory(store, dir);
+    std::string norm = core::library::normalizePath(dir);
+    std::printf("登记曲库根并执行全库扫描（scanDirectory 已移除）：%s\n", norm.c_str());
+    if (!store.upsertLibraryFolder(norm, true)) {
+        std::fprintf(stderr, "登记曲库目录失败\n");
+        return 1;
+    }
+    auto stats = core::library::LibraryScanner::scanLibrary(store);
+    if (stats.cancelled) std::printf("扫描被取消\n");
     std::printf("完成。\n");
     std::printf("  发现文件：%d\n", stats.enumerated);
     std::printf("  新建曲目：%d\n", stats.inserted);
@@ -283,10 +296,11 @@ int runPlayTrack(const std::string& dbPath, int64_t track_id) {
     std::printf("播放：%s — %s\n",
                 track->title.c_str(), track->artist_name.c_str());
 
+    const int64_t playStartMs = wallNowMs();
     auto info = core::playFile(track->file_path.c_str());
 
     if (info.result == core::PlayResult::Ok || info.result == core::PlayResult::Stopped) {
-        store.recordPlay(track_id, info.played_ms);
+        store.recordPlay(track_id, playStartMs, info.played_ms);
         std::printf("已记录播放：played_ms=%lld\n",
                     static_cast<long long>(info.played_ms));
     } else {
@@ -350,9 +364,10 @@ int runPlayQueue(const std::string& dbPath, const std::string& start_uid) {
                     formatDuration(item.duration_ms).c_str());
         std::fflush(stdout);
 
+        const int64_t playStartMs = wallNowMs();
         auto info = core::playFile(item.file_path.c_str());
 
-        store.recordPlay(item.track_id, info.played_ms);
+        store.recordPlay(item.track_id, playStartMs, info.played_ms);
 
         if (info.result == core::PlayResult::DecodeFail) {
             std::printf("  解码失败，跳过\n");
@@ -503,6 +518,7 @@ int runQueue(const std::string& dbPath) {
                     q.origin.c_str());
         if (q.track_id < 0) {
             std::printf("[文件缺失]");
+            if (!q.file_name.empty()) std::printf(" %s", q.file_name.c_str());
         } else {
             std::printf("%s — %s [%s] (%s)",
                         q.title.c_str(),
@@ -587,7 +603,11 @@ int runGetRating(const std::string& dbPath, int64_t track_id) {
 int runRecordPlay(const std::string& dbPath, int64_t track_id, int64_t played_ms) {
     core::library::LibraryStore store;
     if (!openStore(store, dbPath)) return 2;
-    store.recordPlay(track_id, played_ms);
+    // 手动补记没有真实起播时刻，用当前时刻减去播放时长近似开始时间
+    if (!store.recordPlay(track_id, wallNowMs() - played_ms, played_ms)) {
+        std::fprintf(stderr, "记录播放失败\n");
+        return 4;
+    }
     std::printf("已记录：track=%lld, played_ms=%lld\n",
                 static_cast<long long>(track_id),
                 static_cast<long long>(played_ms));
@@ -677,7 +697,7 @@ int runScanLibrary(const std::string& dbPath) {
     if (!openStore(store, dbPath)) return 2;
 
     std::printf("扫描曲库...\n");
-    auto stats = core::library::scanLibrary(store);
+    auto stats = core::library::LibraryScanner::scanLibrary(store);
     std::printf("完成。\n");
     std::printf("  发现文件：%d\n", stats.enumerated);
     std::printf("  新建曲目：%d\n", stats.inserted);

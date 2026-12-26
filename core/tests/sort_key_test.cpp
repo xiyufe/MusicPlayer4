@@ -115,3 +115,11 @@ TEST_CASE("makeWorkKey: artist + 0x1f + title") {
     const std::string expected_cjk = std::string("周杰伦") + '\x1f' + "星之诗";
     CHECK(makeWorkKey("周杰伦", "星之诗") == expected_cjk);
 }
+TEST_CASE("makeWorkKey: missing artist or title falls back to 未知+指纹") {
+    const std::string sep = "\x1f";
+    CHECK(makeWorkKey("", "Title", "fp123") == std::string("未知\x1f") + "fp123");
+    CHECK(makeWorkKey("Artist", "", "fp123") == std::string("未知\x1f") + "fp123");
+    CHECK(makeWorkKey("", "", "fp123") == makeUnknownWorkKey("fp123"));
+    CHECK(makeWorkKey("", "", "fpA") != makeWorkKey("", "", "fpB"));
+    CHECK(makeWorkKey("Artist", "Title", "fp123") == std::string("Artist") + sep + "Title");
+}

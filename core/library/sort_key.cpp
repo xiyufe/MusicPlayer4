@@ -154,7 +154,15 @@ std::string normalizeName(const std::string& utf8Text) {
     return out;
 }
 
-std::string makeWorkKey(const std::string& artist, const std::string& title) {
+std::string makeUnknownWorkKey(const std::string& fingerprint) {
+    return std::string("未知\x1f") + fingerprint;
+}
+
+std::string makeWorkKey(const std::string& artist, const std::string& title,
+                        const std::string& fingerprint) {
+    if (artist.empty() || title.empty()) {
+        return makeUnknownWorkKey(fingerprint);
+    }
     return artist + '\x1f' + title;
 }
 

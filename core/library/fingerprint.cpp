@@ -10,6 +10,7 @@ extern "C" {
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -50,26 +51,87 @@ FingerprintResult computeFingerprint(const std::string& utf8Path) {
         return out;
     }
 
-    AudioPayload payload = locateAudioPayload(utf8Path, static_cast<int64_t>(fileSize));
-    if (!payload.parsed) {
-        payload.offset = 0;
-        payload.length = static_cast<int64_t>(fileSize);
-        out.version = 1;
-    } else {
-        out.version = 2;
-    }
-
     AVSHA* sha = av_sha_alloc();
     if (!sha) {
         std::fprintf(stderr, "computeFingerprint: av_sha_alloc failed\n");
-        out.version = 1;
         return out;
     }
     if (av_sha_init(sha, 256) < 0) {
         std::fprintf(stderr, "computeFingerprint: av_sha_init failed\n");
         av_free(sha);
-        out.version = 1;
         return out;
+    }
+
+    // 1) OGG / Opus：流式收集「头 256 KiB」与「尾 256 KiB 环形窗口」，
+    //    内存固定 ~512 KiB + 单页缓冲（<= 65 KB），不随曲长增长；指纹公式不变。
+    {
+        int64_t totalAudio = 0;
+        size_t headFilled = 0;
+        std::vector<uint8_t> headBuf(static_cast<size_t>(kChunkSize));
+        std::vector<uint8_t> ring(static_cast<size_t>(kChunkSize));
+        size_t ringPos = 0;
+
+        const bool oggOk = forEachOggAudioChunk(
+            utf8Path, static_cast<int64_t>(fileSize),
+            [&](const uint8_t* data, size_t len) {
+                // 填充前 256 KiB head 窗口
+                if (headFilled < headBuf.size()) {
+                    const size_t take = std::min(headBuf.size() - headFilled, len);
+                    std::memcpy(headBuf.data() + headFilled, data, take);
+                    headFilled += take;
+                    data += take;
+                    len -= take;
+                }
+                // 剩余字节写入尾部环形窗口
+                while (len > 0) {
+                    const size_t space = ring.size() - ringPos;
+                    const size_t take = std::min(space, len);
+                    std::memcpy(ring.data() + ringPos, data, take);
+                    ringPos = (ringPos + take) % ring.size();
+                    data += take;
+                    len -= take;
+                }
+                return true;
+            },
+            totalAudio);
+
+        if (oggOk) {
+            uint8_t sizeBytes[8];
+            const uint64_t sz = static_cast<uint64_t>(totalAudio);
+            for (int i = 0; i < 8; ++i) {
+                sizeBytes[i] = static_cast<uint8_t>((sz >> (8 * i)) & 0xFFu);
+            }
+            av_sha_update(sha, sizeBytes, 8);
+
+            av_sha_update(sha, headBuf.data(), headFilled);
+            const size_t tailLen = std::min(static_cast<size_t>(kChunkSize),
+                                            static_cast<size_t>(totalAudio));
+            if (totalAudio <= kChunkSize) {
+                // 不足 256 KiB 时全部音频都在 headBuf 中，首尾窗口重叠部分按公式再喂一次
+                av_sha_update(sha, headBuf.data(), tailLen);
+            } else {
+                // 超过 256 KiB 时 ring 里恰好是末尾 256 KiB（ringPos 为写指针/起点）
+                const size_t tailStart = (ringPos + ring.size() - tailLen) % ring.size();
+                const size_t firstPart = std::min(tailLen, ring.size() - tailStart);
+                av_sha_update(sha, ring.data() + tailStart, firstPart);
+                if (tailLen > firstPart) {
+                    av_sha_update(sha, ring.data(), tailLen - firstPart);
+                }
+            }
+
+            uint8_t digest[32];
+            av_sha_final(sha, digest);
+            av_free(sha);
+            out.hash = toHex(digest, 32);
+            return out;
+        }
+    }
+
+    // 2) 非 OGG（或 OGG 退化整文件）：按文件区间 seek 读头尾，不把音频整块读入内存。
+    AudioPayload payload = locateAudioPayload(utf8Path, static_cast<int64_t>(fileSize));
+    if (!payload.parsed) {
+        payload.offset = 0;
+        payload.length = static_cast<int64_t>(fileSize);
     }
 
     // 1. 8 字节 LE 的 payload.length
@@ -82,7 +144,6 @@ FingerprintResult computeFingerprint(const std::string& utf8Path) {
 
     // 2. head 256 KiB + tail 256 KiB
     if (!payload.buffer.empty()) {
-        // Buffer 路径（OGG 等）
         const size_t total = payload.buffer.size();
         const size_t headLen = std::min<size_t>(
             static_cast<size_t>(kChunkSize), total);
@@ -99,7 +160,6 @@ FingerprintResult computeFingerprint(const std::string& utf8Path) {
         if (!f) {
             std::fprintf(stderr, "computeFingerprint: cannot open %s\n", utf8Path.c_str());
             av_free(sha);
-            out.version = 1;
             return out;
         }
 

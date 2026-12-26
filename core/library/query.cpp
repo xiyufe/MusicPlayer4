@@ -1,4 +1,6 @@
 #include "library_store.h"
+#include "store_util.h"
+#include "smart_playlist.h"
 
 #include <sqlite3.h>
 #include <cstdio>
@@ -65,72 +67,71 @@ std::string toLowerAsciiCopy(std::string s) {
 
 } // namespace
 
-std::vector<AlbumListItem> LibraryStore::listAlbums() {
+std::vector<AlbumListItem> LibraryStore::listAlbums(std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
     std::vector<AlbumListItem> out;
-    if (!db_) return out;
+    if (!db_) { detail::setSqliteErr(nullptr, err, "listAlbums"); return out; }
 
-    const char* sql =
+    detail::Stmt s(db_,
         "SELECT a.id, a.title, COALESCE(ar.name, ''), COALESCE(a.year, 0), "
         "       (SELECT COUNT(*) FROM tracks t WHERE t.album_id = a.id) "
         "FROM albums a "
         "LEFT JOIN artists ar ON ar.id = a.album_artist_id "
-        "ORDER BY a.sort_name, a.id;";
+        "ORDER BY a.sort_name, a.id;");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "listAlbums", s.lastError()); return out; }
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "listAlbums prepare failed: %s\n", sqlite3_errmsg(db_));
-        return out;
-    }
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    while (s.step()) {
         AlbumListItem r;
-        r.id = sqlite3_column_int64(stmt, 0);
-        colText(&r.title, stmt, 1);
-        colText(&r.artist_name, stmt, 2);
-        r.year = sqlite3_column_int(stmt, 3);
-        r.track_count = sqlite3_column_int(stmt, 4);
+        r.id = s.colInt64(0);
+        r.title = s.colText(1);
+        r.artist_name = s.colText(2);
+        r.year = s.colInt(3);
+        r.track_count = s.colInt(4);
         out.push_back(std::move(r));
     }
-    sqlite3_finalize(stmt);
+    if (s.hasError()) {
+        out.clear();
+        detail::setSqliteErr(db_, err, "listAlbums", s.lastError());
+    }
     return out;
 }
 
-std::vector<ArtistListItem> LibraryStore::listArtists() {
+std::vector<ArtistListItem> LibraryStore::listArtists(std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
     std::vector<ArtistListItem> out;
-    if (!db_) return out;
+    if (!db_) { detail::setSqliteErr(nullptr, err, "listArtists"); return out; }
 
-    const char* sql =
+    detail::Stmt s(db_,
         "SELECT ar.id, ar.name, "
         "  (SELECT COUNT(DISTINCT ta.track_id) FROM track_artists ta "
         "   WHERE ta.artist_id = ar.id), "
         "  (SELECT COUNT(*) FROM albums al WHERE al.album_artist_id = ar.id) "
         "FROM artists ar "
-        "ORDER BY ar.sort_name, ar.id;";
+        "ORDER BY ar.sort_name, ar.id;");
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "listArtists", s.lastError()); return out; }
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "listArtists prepare failed: %s\n", sqlite3_errmsg(db_));
-        return out;
-    }
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    while (s.step()) {
         ArtistListItem r;
-        r.id = sqlite3_column_int64(stmt, 0);
-        colText(&r.name, stmt, 1);
-        r.track_count = sqlite3_column_int(stmt, 2);
-        r.album_count = sqlite3_column_int(stmt, 3);
+        r.id = s.colInt64(0);
+        r.name = s.colText(1);
+        r.track_count = s.colInt(2);
+        r.album_count = s.colInt(3);
         out.push_back(std::move(r));
     }
-    sqlite3_finalize(stmt);
+    if (s.hasError()) {
+        out.clear();
+        detail::setSqliteErr(db_, err, "listArtists", s.lastError());
+    }
     return out;
 }
 
-std::vector<TrackRow> LibraryStore::listTracksByAlbum(int64_t album_id) {
+std::vector<TrackRow> LibraryStore::listTracksByAlbum(int64_t album_id, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
     std::vector<TrackRow> out;
-    if (!db_) return out;
+    if (!db_) { detail::setSqliteErr(nullptr, err, "listTracksByAlbum"); return out; }
 
     std::string sql = std::string("SELECT ") + kTrackSelectCols +
         " FROM tracks t "
@@ -139,24 +140,22 @@ std::vector<TrackRow> LibraryStore::listTracksByAlbum(int64_t album_id) {
         "WHERE t.album_id = ? "
         "ORDER BY COALESCE(t.disc_no, 0), COALESCE(t.track_no, 0), t.id;";
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "listTracksByAlbum prepare failed: %s\n", sqlite3_errmsg(db_));
-        return out;
+    detail::Stmt s(db_, sql.c_str());
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "listTracksByAlbum", s.lastError()); return out; }
+    s.bind(1, album_id);
+    while (s.step()) out.push_back(readTrackRow(s.stmtHandle()));
+    if (s.hasError()) {
+        out.clear();
+        detail::setSqliteErr(db_, err, "listTracksByAlbum", s.lastError());
     }
-    sqlite3_bind_int64(stmt, 1, album_id);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        out.push_back(readTrackRow(stmt));
-    }
-    sqlite3_finalize(stmt);
     return out;
 }
 
-std::vector<TrackRow> LibraryStore::listTracksByArtist(int64_t artist_id) {
+std::vector<TrackRow> LibraryStore::listTracksByArtist(int64_t artist_id, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
     std::vector<TrackRow> out;
-    if (!db_) return out;
+    if (!db_) { detail::setSqliteErr(nullptr, err, "listTracksByArtist"); return out; }
 
     std::string sql = std::string("SELECT ") + kTrackSelectCols +
         " FROM tracks t "
@@ -168,64 +167,60 @@ std::vector<TrackRow> LibraryStore::listTracksByArtist(int64_t artist_id) {
         ") "
         "ORDER BY t.title_sort, t.id;";
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "listTracksByArtist prepare failed: %s\n", sqlite3_errmsg(db_));
-        return out;
+    detail::Stmt s(db_, sql.c_str());
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "listTracksByArtist", s.lastError()); return out; }
+    s.bind(1, artist_id);
+    while (s.step()) out.push_back(readTrackRow(s.stmtHandle()));
+    if (s.hasError()) {
+        out.clear();
+        detail::setSqliteErr(db_, err, "listTracksByArtist", s.lastError());
     }
-    sqlite3_bind_int64(stmt, 1, artist_id);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        out.push_back(readTrackRow(stmt));
-    }
-    sqlite3_finalize(stmt);
     return out;
 }
 
-std::vector<TrackRow> LibraryStore::searchTracks(const std::string& keyword, int limit) {
+std::vector<TrackRow> LibraryStore::searchTracks(const std::string& keyword, int limit,
+                                                 std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
     std::vector<TrackRow> out;
-    if (!db_) return out;
-
-    // 空关键词直接返回空
+    if (!db_) { detail::setSqliteErr(nullptr, err, "searchTracks"); return out; }
     if (keyword.empty()) return out;
 
-    const std::string kw = "%" + toLowerAsciiCopy(keyword) + "%";
-
+    // 转义 LIKE 通配符与转义符本身，避免用户输入 "100%" / "a_b" 变成模糊通配匹配
+    std::string esc;
+    esc.reserve(keyword.size() + 8);
+    for (char c : keyword) {
+        if (c == '\\' || c == '%' || c == '_') esc.push_back('\\');
+        esc.push_back(c);
+    }
+    const std::string kw = "%" + toLowerAsciiCopy(esc) + "%";
     std::string sql = std::string("SELECT ") + kTrackSelectCols +
         " FROM tracks t "
         "LEFT JOIN artists ar ON ar.id = t.primary_artist_id "
         "LEFT JOIN albums al ON al.id = t.album_id "
-        "WHERE t.title_search  LIKE ?1 "
-        "   OR t.artist_search LIKE ?1 "
-        "   OR t.album_search  LIKE ?1 "
+        "WHERE t.title_search  LIKE ?1 ESCAPE '\\' "
+        "   OR t.artist_search LIKE ?1 ESCAPE '\\' "
+        "   OR t.album_search  LIKE ?1 ESCAPE '\\' "
         "ORDER BY t.title_sort, t.id";
-
-    if (limit > 0) {
-        sql += " LIMIT ?2";
-    }
+    if (limit > 0) sql += " LIMIT ?2";
     sql += ";";
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "searchTracks prepare failed: %s\n", sqlite3_errmsg(db_));
-        return out;
+    detail::Stmt s(db_, sql.c_str());
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "searchTracks", s.lastError()); return out; }
+    s.bind(1, kw);
+    if (limit > 0) s.bind(2, limit);
+    while (s.step()) out.push_back(readTrackRow(s.stmtHandle()));
+    if (s.hasError()) {
+        out.clear();
+        detail::setSqliteErr(db_, err, "searchTracks", s.lastError());
     }
-    sqlite3_bind_text(stmt, 1, kw.c_str(), static_cast<int>(kw.size()), SQLITE_TRANSIENT);
-    if (limit > 0) {
-        sqlite3_bind_int(stmt, 2, limit);
-    }
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        out.push_back(readTrackRow(stmt));
-    }
-    sqlite3_finalize(stmt);
     return out;
 }
 
-std::optional<TrackRow> LibraryStore::getTrackById(int64_t track_id) {
+std::optional<TrackRow> LibraryStore::getTrackById(int64_t track_id, std::string* err) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!db_) return std::nullopt;
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "getTrackById"); return std::nullopt; }
 
     std::string sql = std::string("SELECT ") + kTrackSelectCols +
         " FROM tracks t "
@@ -233,19 +228,91 @@ std::optional<TrackRow> LibraryStore::getTrackById(int64_t track_id) {
         "LEFT JOIN albums al ON al.id = t.album_id "
         "WHERE t.id = ?;";
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        std::fprintf(stderr, "getTrackById prepare failed: %s\n", sqlite3_errmsg(db_));
-        return std::nullopt;
-    }
-    sqlite3_bind_int64(stmt, 1, track_id);
-
+    detail::Stmt s(db_, sql.c_str());
+    if (!s.valid()) { detail::setSqliteErr(db_, err, "getTrackById", s.lastError()); return std::nullopt; }
+    s.bind(1, track_id);
     std::optional<TrackRow> result;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        result = readTrackRow(stmt);
-    }
-    sqlite3_finalize(stmt);
+    int rc = s.stepRaw();
+    if (rc == SQLITE_ROW) result = readTrackRow(s.stmtHandle());
+    else if (s.hasError()) detail::setSqliteErr(db_, err, "getTrackById", s.lastError());
     return result;
+}
+
+namespace {
+
+std::vector<TrackRow> runSmartSql(sqlite3* db, const CompiledSmartQuery& cq,
+                                  int limit, int offset, std::string* err) {
+    std::string sql = std::string("SELECT ") + kTrackSelectCols +
+        " FROM tracks t "
+        "LEFT JOIN artists ar ON ar.id = t.primary_artist_id "
+        "LEFT JOIN albums al ON al.id = t.album_id ";
+    if (cq.needsStatsJoin)  sql += "LEFT JOIN v_stats s ON s.stats_key = t.work_key ";
+    if (cq.needsRatingJoin) sql += "LEFT JOIN track_ratings tr ON tr.work_key = t.work_key ";
+    sql += "WHERE " + cq.whereSql + " ORDER BY t.title_sort, t.id";
+    if (limit >= 0) sql += " LIMIT ? OFFSET ?";
+
+    std::vector<TrackRow> out;
+    detail::Stmt s(db, sql.c_str());
+    if (!s.valid()) { detail::setSqliteErr(db, err, "querySmartTracks prepare", s.lastError()); return out; }
+    int idx = 1;
+    for (const auto& p : cq.params) {
+        if (p.is_text) s.bind(idx, p.s);
+        else s.bind(idx, p.i);
+        ++idx;
+    }
+    if (limit >= 0) {
+        s.bind(idx++, static_cast<int64_t>(limit));
+        s.bind(idx++, static_cast<int64_t>(offset > 0 ? offset : 0));
+    }
+    while (s.step()) out.push_back(readTrackRow(s.stmtHandle()));
+    if (s.hasError()) {
+        out.clear();
+        detail::setSqliteErr(db, err, "querySmartTracks step", s.lastError());
+    }
+    return out;
+}
+
+} // namespace
+
+std::vector<TrackRow> LibraryStore::querySmartTracks(const std::string& smart_query_json,
+                                                     int limit, int offset, std::string* err) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "querySmartTracks"); return {}; }
+
+    CompiledSmartQuery cq;
+    std::string cErr;
+    if (!compileSmartQuery(smart_query_json, cq, &cErr)) {
+        detail::setErr(err, "querySmartTracks: " + cErr);
+        return {};
+    }
+    return runSmartSql(db_, cq, limit, offset, err);
+}
+
+std::vector<TrackRow> LibraryStore::querySmartPlaylist(int64_t playlist_id,
+                                                       int limit, int offset, std::string* err) {
+    detail::clearErr(err);
+    if (!db_) { detail::setSqliteErr(nullptr, err, "querySmartPlaylist"); return {}; }
+
+    // 先短锁读 smart_query，再交给 querySmartTracks（它内部自行加锁，避免非递归互斥量重入死锁）
+    std::string smartJson;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        detail::Stmt q(db_, "SELECT kind, COALESCE(smart_query, '') FROM playlists WHERE id = ? AND deleted_at IS NULL;");
+        if (!q.valid()) { detail::setSqliteErr(db_, err, "querySmartPlaylist lookup", q.lastError()); return {}; }
+        q.bind(1, playlist_id);
+        if (!q.step()) {
+            if (q.hasError()) detail::setSqliteErr(db_, err, "querySmartPlaylist step", q.lastError());
+            else detail::setErr(err, "querySmartPlaylist: playlist not found or deleted");
+            return {};
+        }
+        if (q.colText(0) != "smart") {
+            detail::setErr(err, "querySmartPlaylist: playlist kind is not 'smart'");
+            return {};
+        }
+        smartJson = q.colText(1);
+    }
+    return querySmartTracks(smartJson, limit, offset, err);
 }
 
 } // namespace core::library

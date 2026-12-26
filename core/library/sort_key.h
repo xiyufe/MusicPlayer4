@@ -20,8 +20,12 @@ std::string makeSortKey(const std::string& utf8Text);
 // 用于 genres.normalized_name。
 std::string normalizeName(const std::string& utf8Text);
 
-// 统计聚合键 = artist + '\x1f' + title（原样，不归一化）。
+// 统计聚合键（原样拼接，不转小写）：
+//   artist 与 title 均非空时：artist + '\x1f' + title（换编码版本仍聚合到一起）；
+//   缺任意一个时："未知\x1f" + fingerprint（未知作品按文件指纹独立聚合，不互相合并、也不进次数排行）。
 // 用于 tracks.work_key / track_ratings.work_key / play_history.work_key / play_stats.stats_key。
-std::string makeWorkKey(const std::string& artist, const std::string& title);
+std::string makeWorkKey(const std::string& artist, const std::string& title,
+                        const std::string& fingerprint = std::string());
+std::string makeUnknownWorkKey(const std::string& fingerprint);
 
 } // namespace core::library

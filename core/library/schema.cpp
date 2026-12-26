@@ -19,9 +19,8 @@ bool exec(sqlite3* db, const char* sql) {
     return true;
 }
 
-// ---------- v1 建表脚本 ----------
-bool migrateV1(sqlite3* db) {
-    const char* sql = R"SQL(
+// 单一合并 v1 建库脚本：包含原 v2–v5 的全部最终列、约束与索引，不再逐版迁移。
+const char* kV1SchemaSql = R"SQL(
 CREATE TABLE artists (
     id         INTEGER PRIMARY KEY,
     name       TEXT    NOT NULL,
@@ -49,12 +48,10 @@ CREATE TABLE albums (
 CREATE INDEX idx_albums_sort ON albums(sort_name);
 CREATE UNIQUE INDEX idx_albums_unique
     ON albums(COALESCE(album_artist_id, -1), title);
-
 CREATE TABLE tracks (
     id                  INTEGER PRIMARY KEY,
     fingerprint         TEXT    NOT NULL UNIQUE,
-    fingerprint_version INTEGER NOT NULL DEFAULT 1,
-    work_key            TEXT,
+    work_key            TEXT    NOT NULL CHECK (length(work_key) > 0),
     album_id            INTEGER REFERENCES albums(id) ON DELETE SET NULL,
     primary_artist_id   INTEGER REFERENCES artists(id) ON DELETE SET NULL,
     title               TEXT    NOT NULL,
@@ -76,14 +73,13 @@ CREATE TABLE tracks (
     has_local_file      INTEGER NOT NULL DEFAULT 0,
     added_at            INTEGER NOT NULL
 );
-CREATE INDEX idx_tracks_album      ON tracks(album_id);
-CREATE INDEX idx_tracks_artist     ON tracks(primary_artist_id);
-CREATE INDEX idx_tracks_added      ON tracks(added_at DESC);
-CREATE INDEX idx_tracks_missing    ON tracks(id) WHERE has_local_file = 0;
-CREATE INDEX idx_tracks_workkey    ON tracks(work_key) WHERE work_key IS NOT NULL;
-CREATE INDEX idx_tracks_title_sort ON tracks(title_sort);
+CREATE INDEX idx_tracks_album       ON tracks(album_id);
+CREATE INDEX idx_tracks_artist      ON tracks(primary_artist_id);
+CREATE INDEX idx_tracks_added       ON tracks(added_at DESC);
+CREATE INDEX idx_tracks_missing     ON tracks(id) WHERE has_local_file = 0;
+CREATE INDEX idx_tracks_workkey     ON tracks(work_key);
+CREATE INDEX idx_tracks_title_sort  ON tracks(title_sort);
 CREATE INDEX idx_tracks_album_order ON tracks(album_id, disc_no, track_no);
-
 CREATE TABLE track_files (
     id             INTEGER PRIMARY KEY,
     track_id       INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -123,13 +119,6 @@ CREATE TABLE library_folders (
     checked  INTEGER NOT NULL,
     added_at INTEGER NOT NULL
 );
-)SQL";
-
-    return exec(db, sql);
-}
-
-bool migrateV2(sqlite3* db) {
-    const char* sql = R"SQL(
 CREATE TABLE playlists (
     id          INTEGER PRIMARY KEY,
     uid         TEXT    NOT NULL UNIQUE,
@@ -168,17 +157,12 @@ CREATE UNIQUE INDEX idx_items_unique_track ON playlist_items(playlist_id, track_
 CREATE INDEX idx_items_pending  ON playlist_items(playlist_id)
     WHERE deleted_at IS NULL AND track_id IS NULL
       AND ref_fingerprint IS NOT NULL AND ref_fingerprint != '';
-)SQL";
-    return exec(db, sql);
-}
-
-bool migrateV3(sqlite3* db) {
-    const char* sql = R"SQL(
 CREATE TABLE play_queue (
     id        INTEGER PRIMARY KEY,
     uid       TEXT    NOT NULL UNIQUE,
     order_key INTEGER NOT NULL,
     track_id  INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+    file_name TEXT,                       -- 文件名快照（入队时写入；track_id 为 NULL 时兜底显示）
     origin    TEXT    NOT NULL CHECK (origin IN ('user','play_next','context','shuffle')),
     added_at  INTEGER NOT NULL
 );
@@ -189,12 +173,6 @@ CREATE TABLE play_queue_meta (
     value       TEXT    NOT NULL,
     position_ms INTEGER NOT NULL DEFAULT 0
 );
-)SQL";
-    return exec(db, sql);
-}
-
-bool migrateV4(sqlite3* db) {
-    const char* sql = R"SQL(
 CREATE TABLE track_ratings (
     id         INTEGER PRIMARY KEY,
     work_key   TEXT    NOT NULL UNIQUE,
@@ -206,7 +184,7 @@ CREATE INDEX idx_ratings_sync ON track_ratings(updated_at);
 
 CREATE TABLE play_history (
     uid             TEXT    NOT NULL UNIQUE,
-    work_key        TEXT,
+    work_key        TEXT    NOT NULL,          -- 写入时算好冻结；与 tracks.work_key 无强制外键（跨设备独立）
     played_at       INTEGER NOT NULL,
     played_ms       INTEGER NOT NULL,
     title_snapshot  TEXT,
@@ -217,8 +195,7 @@ CREATE TABLE play_history (
     updated_by      TEXT    NOT NULL
 );
 CREATE INDEX idx_history_time ON play_history(played_at DESC);
-CREATE INDEX idx_history_work ON play_history(work_key, played_at DESC)
-    WHERE work_key IS NOT NULL;
+CREATE INDEX idx_history_work ON play_history(work_key, played_at DESC);
 CREATE INDEX idx_history_sync ON play_history(updated_at);
 
 CREATE TABLE play_stats (
@@ -237,15 +214,13 @@ CREATE TABLE play_stats (
 CREATE VIEW v_stats AS
 SELECT s.stats_key,
        SUM(s.play_count)      AS play_count,
-       SUM(s.total_played_ms) AS total_played_ms
+       SUM(s.total_played_ms) AS total_played_ms,
+       MAX(s.last_played_at)  AS last_played_at
 FROM play_stats s
 GROUP BY s.stats_key
 HAVING SUM(s.total_played_ms) > 0;
 )SQL";
-    return exec(db, sql);
-}
 
-// 在当前事务里插一行 schema_version
 bool recordVersion(sqlite3* db, int version) {
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(
@@ -267,23 +242,10 @@ bool recordVersion(sqlite3* db, int version) {
     return true;
 }
 
-// 用事务包一次版本迁移；失败回滚
-bool runMigration(sqlite3* db, int version, bool (*fn)(sqlite3*)) {
-    if (!exec(db, "BEGIN IMMEDIATE;")) return false;
-    if (!fn(db) || !recordVersion(db, version)) {
-        exec(db, "ROLLBACK;");
-        return false;
-    }
-    if (!exec(db, "COMMIT;")) {
-        exec(db, "ROLLBACK;");
-        return false;
-    }
-    return true;
-}
-
 } // namespace
 
 bool applyMigrations(sqlite3* db) {
+    if (!db) return false;
     if (!exec(db,
         "CREATE TABLE IF NOT EXISTS schema_version (\n"
         "    version    INTEGER PRIMARY KEY,\n"
@@ -295,11 +257,11 @@ bool applyMigrations(sqlite3* db) {
     int current = 0;
     {
         sqlite3_stmt* stmt = nullptr;
-        int rc = sqlite3_prepare_v2(
-            db, "SELECT COALESCE(MAX(version), 0) FROM schema_version;",
-            -1, &stmt, nullptr);
-        if (rc != SQLITE_OK) {
+        if (sqlite3_prepare_v2(
+                db, "SELECT COALESCE(MAX(version), 0) FROM schema_version;",
+                -1, &stmt, nullptr) != SQLITE_OK) {
             std::fprintf(stderr, "query schema_version: %s\n", sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
             return false;
         }
         if (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -308,27 +270,50 @@ bool applyMigrations(sqlite3* db) {
         sqlite3_finalize(stmt);
     }
 
-    if (current >= kLatestVersion) return true;
-
-    // 逐版迁移 —— 后续加 v2、v3 时在下面追加 if 分支即可
-    if (current < 1) {
-        if (!runMigration(db, 1, migrateV1)) return false;
-        current = 1;
-    }
-    if (current < 2) {
-        if (!runMigration(db, 2, migrateV2)) return false;
-        current = 2;
-    }
-    if (current < 3) {
-        if (!runMigration(db, 3, migrateV3)) return false;
-        current = 3;
-    }
-    if (current < 4) {
-        if (!runMigration(db, 4, migrateV4)) return false;
-        current = 4;
+    int bizObjects = 0;
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type IN ('table', 'view') AND name <> 'schema_version';",
+                -1, &stmt, nullptr) != SQLITE_OK) {
+            std::fprintf(stderr, "query sqlite_master: %s\n", sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return false;
+        }
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            bizObjects = sqlite3_column_int(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
     }
 
-    return current >= kLatestVersion;
+    if (current == kLatestVersion) {
+        if (bizObjects == 0) {
+            std::fprintf(stderr, "schema_version is %d but database has no tables\n", current);
+            return false;
+        }
+        return true;
+    }
+
+    if (current != 0 || bizObjects != 0) {
+        std::fprintf(stderr,
+                     "Unsupported schema_version %d (expected 0 or %d). "
+                     "Migrations are merged into a single v1; delete the old database and rescan.\n",
+                     current, kLatestVersion);
+        return false;
+    }
+
+    if (!exec(db, "BEGIN IMMEDIATE;")) return false;
+    if (!exec(db, kV1SchemaSql) || !recordVersion(db, kLatestVersion)) {
+        exec(db, "ROLLBACK;");
+        return false;
+    }
+    if (!exec(db, "COMMIT;")) {
+        exec(db, "ROLLBACK;");
+        return false;
+    }
+    return true;
 }
 
 } // namespace core::library::schema
